@@ -4,14 +4,19 @@
 
 **A standalone Windows 10/11 daemon that stops mouse stutter, sluggish typing, and slow Alt-Tab under heavy CPU and GPU load.**
 
+<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon"></a>
+
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Language](https://img.shields.io/badge/C%2B%2B20-Win32%20%2F%20NT%20%2F%20WDDM-2b2b2b?style=for-the-badge&logo=cplusplus&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-2ea043?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-2b2b2b?style=for-the-badge)
 
-**[Why Windows stalls](#why-windows-stalls-under-load) · [Measured results](#measured-results) · [How it works](#how-it-works) · [Install](#install) · [Configuration](#configuration) · [Safety and limits](#safety-and-limits) · [Building](#building-from-source) · [AI Disclosure](#ai-disclosure)**
+**[Why Windows stalls](#why-windows-stalls-under-load) · [Measured results](#measured-results) · [How it works](#how-it-works) · [Install](#install) · [Configuration](#configuration) · [Safety and limits](#safety-and-limits) · [Building](#building-from-source) · [AI Disclosure](#ai-disclosure) · [Support](#support)**
 
 </div>
+
+> [!IMPORTANT]
+> **WinCompositorGuard is made by one person in their spare time.** If it fixed your stutter and you want to support further work on it, please consider supporting on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 <p align="center">
   <img src="docs/benchmark.svg" alt="Measured DwmFlush refresh rate, frame spikes, and dwm.exe CPU saturation before and after running WinCompositorGuard" width="880">
@@ -154,3 +159,9 @@ MIT. See [LICENSE](LICENSE).
 ## AI Disclosure
 
 AI coding tools were used in profiling the compositor bottleneck, writing the C++20 implementation, and drafting this documentation. My focus has been on diagnosing the stutter on real hardware, verifying every measurement before and after each change, testing the daemon under live gaming and multitasking load, and deciding the design trade-offs.
+
+## Support
+
+WinCompositorGuard is built in spare time by one person. If it helped you and you want to support ongoing work on this and other tools, supporting it on Patreon is the way to help:
+
+<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon"></a>
