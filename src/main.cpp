@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -38,11 +39,12 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.0
+// WinCompositorGuard v1.0.2
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
-//   - Dynamic hybrid/homogeneous CPU topology detection (Intel P/E + AMD Ryzen)
+//   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
 //   - Automatic heavy workload isolation off the reserved interactive physical core
+//   - Multi-monitor & multi-adapter DWM/DXGI compositor telemetry
 //   - WDDM kernel GPU priority enforcement (D3DKMTSetProcessSchedulingPriorityClass)
 //   - Surgical runaway Priority >= 15 thread neutralizer
 //   - Shell & global WH_KEYBOARD_LL/WH_MOUSE_LL anti-demotion protection
@@ -51,8 +53,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.1";
-inline constexpr const char*    APP_VERSION_A    = "1.0.1";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.2";
+inline constexpr const char*    APP_VERSION_A    = "1.0.2";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -281,7 +283,7 @@ static int run_hidden_command(const std::wstring& cmdLine) {
 }
 
 // ---------------------------------------------------------------------------
-// Universal CPU Topology Discovery (Intel P/E Hybrid + AMD Ryzen)
+// Universal CPU Topology Discovery (Intel P/E/LP-E Hybrid + AMD Dual-CCD X3D)
 // ---------------------------------------------------------------------------
 
 struct CpuTopology {
@@ -289,15 +291,162 @@ struct CpuTopology {
     int perfCores = 0;
     int effCores = 0;
     int logicalProcessors = 0;
+    int ccdCount = 1;
+    uint32_t interactiveL3Mb = 0;
+    uint32_t vcacheL3Mb = 0;
     bool isHybrid = false;
     bool usingECore = false;
+    bool isAsymmetricX3d = false;
+    bool multiGroup = false;
     DWORD_PTR fullMask = 0;
     DWORD_PTR interactiveLaneMask = 0; // Reserved physical core for DWM + input
     DWORD_PTR workloadLaneMask = 0;    // Remaining cores for games/apps/compilers
 };
 
-static CpuTopology detect_cpu_topology(bool preferECore) {
+struct RawCoreEntry {
+    DWORD_PTR mask = 0;
+    BYTE effClass = 0;
+};
+
+struct RawL3Domain {
+    DWORD_PTR mask = 0;
+    DWORD sizeBytes = 0;
+};
+
+static CpuTopology build_cpu_topology(
+    const std::vector<RawCoreEntry>& cores,
+    const std::vector<RawL3Domain>& l3Domains,
+    bool preferECore,
+    bool multiGroup,
+    int totalPhysicalOverride = 0,
+    int totalLogicalOverride = 0) {
+
     CpuTopology topo{};
+    topo.multiGroup = multiGroup;
+    if (cores.empty()) return topo;
+
+    BYTE maxEff = 0;
+    BYTE minEff = 255;
+    for (const auto& c : cores) {
+        topo.fullMask |= c.mask;
+        if (c.effClass > maxEff) maxEff = c.effClass;
+        if (c.effClass < minEff) minEff = c.effClass;
+    }
+
+    topo.physicalCores = (totalPhysicalOverride > 0) ? totalPhysicalOverride : (int)cores.size();
+    topo.isHybrid = (maxEff != minEff);
+    if (totalLogicalOverride > 0) {
+        topo.logicalProcessors = totalLogicalOverride;
+    } else {
+        for (int i = 0; i < 64; ++i) {
+            if ((topo.fullMask >> i) & 1ULL) topo.logicalProcessors++;
+        }
+    }
+
+    std::vector<DWORD_PTR> perfMasks;
+    std::vector<DWORD_PTR> bestEffMasks; // Highest non-P tier (avoids weak SoC LP-E cores on 3-tier Core Ultra)
+    BYTE bestEffClass = 0;
+    bool hasEff = false;
+    for (const auto& c : cores) {
+        if (topo.isHybrid && c.effClass < maxEff) {
+            topo.effCores++;
+            if (!hasEff || c.effClass > bestEffClass) {
+                bestEffClass = c.effClass;
+                hasEff = true;
+            }
+        }
+    }
+    for (const auto& c : cores) {
+        if (!topo.isHybrid || c.effClass == maxEff) {
+            perfMasks.push_back(c.mask);
+        } else if (hasEff && c.effClass == bestEffClass) {
+            bestEffMasks.push_back(c.mask);
+        }
+    }
+    topo.perfCores = (int)perfMasks.size();
+
+    // Never confine processes to Group 0 on >64-thread multi-group systems (Threadripper/EPYC),
+    // because SetProcessAffinityMask would restrict multi-group apps to a single processor group.
+    if (topo.multiGroup || topo.physicalCores < 4 || perfMasks.empty()) {
+        topo.interactiveLaneMask = topo.fullMask;
+        topo.workloadLaneMask = topo.fullMask;
+        return topo;
+    }
+
+    // Opt-in for hybrid CPUs (e.g. 6P+8E or 60-144Hz) so games keep all P-cores
+    if (topo.isHybrid && preferECore && !bestEffMasks.empty()) {
+        topo.interactiveLaneMask = bestEffMasks.back();
+        topo.usingECore = true;
+        topo.workloadLaneMask = topo.fullMask & ~topo.interactiveLaneMask;
+        return topo;
+    }
+
+    // Map performance cores to their L3 cache domains (CCDs).
+    // Filtering strictly to perfMasks prevents hybrid Zen 5 + Zen 5c chips (e.g. Strix Point,
+    // 16MB vs 8MB L3) from being misclassified as dual-CCD X3D.
+    struct PerfDomain {
+        DWORD_PTR l3Mask = 0;
+        DWORD sizeBytes = 0;
+        std::vector<DWORD_PTR> coreMasks;
+    };
+    std::vector<PerfDomain> perfDomains;
+    for (const auto& d : l3Domains) {
+        if (d.mask == 0 || d.sizeBytes == 0) continue;
+        PerfDomain pd{d.mask, d.sizeBytes, {}};
+        for (DWORD_PTR cm : perfMasks) {
+            if ((cm & d.mask) != 0) pd.coreMasks.push_back(cm);
+        }
+        if (!pd.coreMasks.empty()) {
+            perfDomains.push_back(std::move(pd));
+        }
+    }
+
+    if (perfDomains.size() >= 2) {
+        topo.ccdCount = (int)perfDomains.size();
+        DWORD minL3 = perfDomains[0].sizeBytes;
+        DWORD maxL3 = perfDomains[0].sizeBytes;
+        for (const auto& pd : perfDomains) {
+            if (pd.sizeBytes < minL3) minL3 = pd.sizeBytes;
+            if (pd.sizeBytes > maxL3) maxL3 = pd.sizeBytes;
+        }
+
+        if (maxL3 > minL3) {
+            // Dual-CCD Ryzen X3D (e.g. 7900X3D/7950X3D/9900X3D/9950X3D):
+            // Pin DWM to the last core of the non-X3D frequency CCD (smaller L3, e.g. 32MB vs 96MB)
+            // so 100% of V-Cache cores stay untouched for games AND DWM gets higher boost clocks.
+            topo.isAsymmetricX3d = true;
+            topo.interactiveL3Mb = minL3 / (1024 * 1024);
+            topo.vcacheL3Mb = maxL3 / (1024 * 1024);
+            for (auto it = perfDomains.rbegin(); it != perfDomains.rend(); ++it) {
+                if (it->sizeBytes == minL3) {
+                    topo.interactiveLaneMask = it->coreMasks.back();
+                    break;
+                }
+            }
+        } else {
+            // Symmetric multi-CCD (e.g. 7950X/9950X/5950X):
+            // Pick the last core of the secondary CCD (CCD1) to keep primary CPPC-preferred CCD0 intact.
+            topo.interactiveL3Mb = maxL3 / (1024 * 1024);
+            topo.interactiveLaneMask = perfDomains.back().coreMasks.back();
+        }
+    } else {
+        topo.ccdCount = 1;
+        if (perfDomains.size() == 1) {
+            topo.interactiveL3Mb = perfDomains[0].sizeBytes / (1024 * 1024);
+        }
+        topo.interactiveLaneMask = perfMasks.back();
+    }
+
+    if (topo.interactiveLaneMask == 0) {
+        topo.interactiveLaneMask = perfMasks.back();
+    }
+    topo.workloadLaneMask = topo.fullMask & ~topo.interactiveLaneMask;
+    return topo;
+}
+
+static CpuTopology detect_cpu_topology(bool preferECore) {
+    bool multiGroup = (GetActiveProcessorGroupCount() > 1);
+
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     std::vector<uint8_t> buf(len);
@@ -305,74 +454,72 @@ static CpuTopology detect_cpu_topology(bool preferECore) {
             RelationProcessorCore,
             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
             &len)) {
-        struct CoreEntry {
-            DWORD_PTR mask;
-            BYTE effClass;
-        };
-        std::vector<CoreEntry> cores;
-        BYTE maxEff = 0;
-        BYTE minEff = 255;
+        std::vector<RawCoreEntry> group0Cores;
+        int totalPhys = 0;
+        int totalLog = 0;
 
         size_t off = 0;
         while (off < len) {
             auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
             if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
-                DWORD_PTR mask = info->Processor.GroupMask[0].Mask;
-                BYTE eff = info->Processor.EfficiencyClass;
-                cores.push_back({mask, eff});
-                topo.fullMask |= mask;
-                if (eff > maxEff) maxEff = eff;
-                if (eff < minEff) minEff = eff;
+                totalPhys++;
+                for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+                    DWORD_PTR m = info->Processor.GroupMask[g].Mask;
+                    for (int b = 0; b < 64; ++b) {
+                        if ((m >> b) & 1ULL) totalLog++;
+                    }
+                    if (info->Processor.GroupMask[g].Group == 0 && m != 0) {
+                        group0Cores.push_back({m, info->Processor.EfficiencyClass});
+                    }
+                }
             }
             off += info->Size;
         }
 
-        topo.physicalCores = (int)cores.size();
-        topo.isHybrid = (maxEff != minEff);
-        for (int i = 0; i < 64; ++i) {
-            if ((topo.fullMask >> i) & 1ULL) topo.logicalProcessors++;
-        }
-
-        std::vector<DWORD_PTR> perfMasks;
-        std::vector<DWORD_PTR> effMasks;
-        for (const auto& c : cores) {
-            if (!topo.isHybrid || c.effClass == maxEff) {
-                perfMasks.push_back(c.mask);
-            } else if (c.effClass == minEff) {
-                effMasks.push_back(c.mask);
-            }
-        }
-        topo.perfCores = (int)perfMasks.size();
-        topo.effCores = (int)effMasks.size();
-
-        if (topo.physicalCores >= 4 && !perfMasks.empty()) {
-            if (topo.isHybrid && preferECore && !effMasks.empty()) {
-                // Opt-in for Intel hybrid CPUs (e.g. 6P+8E or 60-144Hz) so games keep all P-cores
-                topo.interactiveLaneMask = effMasks.back();
-                topo.usingECore = true;
-            } else {
-                // Default: last P-core (or last core of CCD0 on dual-CCD Ryzen)
-                size_t chosenIdx = perfMasks.size() - 1;
-                if (!topo.isHybrid && perfMasks.size() >= 12) {
-                    chosenIdx = (perfMasks.size() / 2) - 1;
+        // Query L3 cache domains via RelationCache (detects Dual-CCD X3D 32MB vs 96MB L3)
+        std::vector<RawL3Domain> l3Domains;
+        DWORD cacheLen = 0;
+        GetLogicalProcessorInformationEx(RelationCache, nullptr, &cacheLen);
+        std::vector<uint8_t> cacheBuf(cacheLen);
+        if (cacheLen > 0 && GetLogicalProcessorInformationEx(
+                RelationCache,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.data()),
+                &cacheLen)) {
+            size_t coff = 0;
+            while (coff < cacheLen) {
+                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.data() + coff);
+                if (info->Relationship == RelationCache && info->Cache.Level == 3 && info->Cache.CacheSize > 0) {
+                    const GROUP_AFFINITY* masks = &info->Cache.GroupMask;
+                    WORD gCount = (info->Cache.GroupCount > 0) ? info->Cache.GroupCount : 1;
+                    for (WORD g = 0; g < gCount; ++g) {
+                        if (masks[g].Group == 0 && masks[g].Mask != 0) {
+                            bool exists = false;
+                            for (const auto& d : l3Domains) {
+                                if (d.mask == masks[g].Mask) { exists = true; break; }
+                            }
+                            if (!exists) {
+                                l3Domains.push_back({masks[g].Mask, info->Cache.CacheSize});
+                            }
+                        }
+                    }
                 }
-                topo.interactiveLaneMask = perfMasks[chosenIdx];
+                coff += info->Size;
             }
-            topo.workloadLaneMask = topo.fullMask & ~topo.interactiveLaneMask;
-        } else {
-            topo.interactiveLaneMask = topo.fullMask;
-            topo.workloadLaneMask = topo.fullMask;
         }
-    } else {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        topo.logicalProcessors = (int)si.dwNumberOfProcessors;
-        topo.physicalCores = std::max(1, topo.logicalProcessors / 2);
-        topo.perfCores = topo.physicalCores;
-        topo.fullMask = (topo.logicalProcessors >= 64) ? ~DWORD_PTR(0) : ((DWORD_PTR(1) << topo.logicalProcessors) - 1);
-        topo.interactiveLaneMask = topo.fullMask;
-        topo.workloadLaneMask = topo.fullMask;
+
+        return build_cpu_topology(group0Cores, l3Domains, preferECore, multiGroup, totalPhys, totalLog);
     }
+
+    CpuTopology topo{};
+    topo.multiGroup = multiGroup;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    topo.logicalProcessors = (int)si.dwNumberOfProcessors;
+    topo.physicalCores = std::max(1, topo.logicalProcessors / 2);
+    topo.perfCores = topo.physicalCores;
+    topo.fullMask = (topo.logicalProcessors >= 64) ? ~DWORD_PTR(0) : ((DWORD_PTR(1) << topo.logicalProcessors) - 1);
+    topo.interactiveLaneMask = topo.fullMask;
+    topo.workloadLaneMask = topo.fullMask;
     return topo;
 }
 
@@ -382,7 +529,7 @@ static CpuTopology detect_cpu_topology(bool preferECore) {
 
 struct GuardConfig {
     bool monitorOnly = false;
-    bool paused = false;
+    std::atomic<bool> paused{false};
     bool autoHealDwm = true;
     bool isolateInteractiveCore = true;
     bool preferECore = false;
@@ -457,7 +604,7 @@ static void parse_csv_into(const std::wstring& val, std::unordered_set<std::wstr
 static void write_default_config_if_missing(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES) return;
-    std::ofstream f(wide_to_utf8(path));
+    std::ofstream f{std::filesystem::path(path)};
     if (!f) return;
     f << "# WinCompositorGuard configuration\n"
       << "# Restart WinCompositorGuard or toggle from the tray menu after editing.\n\n"
@@ -482,7 +629,7 @@ static void write_default_config_if_missing(const std::wstring& path) {
 static void load_config_file(GuardConfig& cfg) {
     std::wstring path = get_config_path();
     write_default_config_if_missing(path);
-    std::ifstream f(wide_to_utf8(path));
+    std::ifstream f{std::filesystem::path(path)};
     if (!f) return;
     std::string line;
     while (std::getline(f, line)) {
@@ -699,18 +846,110 @@ static bool fix_mmcss_responsiveness() {
 }
 
 // ---------------------------------------------------------------------------
-// Live Compositor & VBlank Benchmark Thread
+// Live Compositor & VBlank Benchmark Thread (Multi-Monitor & Multi-GPU Aware)
 // ---------------------------------------------------------------------------
+
+struct DisplayTopology {
+    uint32_t primaryHz = 60;
+    uint32_t maxHz = 60;
+    uint32_t activeDisplays = 0;
+    std::wstring primaryDeviceName;
+    std::wstring maxHzDeviceName;
+};
+
+static DisplayTopology probe_active_displays() {
+    DisplayTopology dt{};
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        bool attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+        bool mirror = (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0;
+        if (attached && !mirror) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+                uint32_t hz = dm.dmDisplayFrequency;
+                dt.activeDisplays++;
+                if ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0) {
+                    dt.primaryHz = hz;
+                    dt.primaryDeviceName = dd.DeviceName;
+                }
+                if (dt.maxHzDeviceName.empty() || hz > dt.maxHz) {
+                    dt.maxHz = hz;
+                    dt.maxHzDeviceName = dd.DeviceName;
+                }
+            }
+        }
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+    }
+
+    if (dt.activeDisplays == 0) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+            dt.primaryHz = dm.dmDisplayFrequency;
+            dt.maxHz = dm.dmDisplayFrequency;
+            dt.activeDisplays = 1;
+        }
+    } else if (dt.primaryDeviceName.empty()) {
+        dt.primaryHz = dt.maxHz;
+        dt.primaryDeviceName = dt.maxHzDeviceName;
+    }
+    if (dt.maxHz < dt.primaryHz) dt.maxHz = dt.primaryHz;
+    return dt;
+}
+
+static double query_dwm_compose_hz() {
+    DWM_TIMING_INFO dti{};
+    dti.cbSize = sizeof(dti);
+    if (FAILED(DwmGetCompositionTimingInfo(nullptr, &dti))) return 0.0;
+    auto ratioHz = [](const UNSIGNED_RATIO& r) -> double {
+        return (r.uiDenominator > 0)
+            ? (static_cast<double>(r.uiNumerator) / static_cast<double>(r.uiDenominator))
+            : 0.0;
+    };
+    double hz = ratioHz(dti.rateCompose);
+    if (hz < 20.0 || hz > 1000.0) hz = ratioHz(dti.rateRefresh);
+    if ((hz < 20.0 || hz > 1000.0) && dti.qpcRefreshPeriod > 0) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            hz = static_cast<double>(freq.QuadPart) / static_cast<double>(dti.qpcRefreshPeriod);
+        }
+    }
+    return (hz >= 20.0 && hz <= 1000.0) ? hz : 0.0;
+}
+
+static bool query_output_mpo(IDXGIOutput* out) {
+    if (!out) return false;
+    static const GUID IID_IDXGIOutput2_local =
+        {0x595e39d1, 0x2724, 0x4663, {0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64}};
+    void* out2 = nullptr;
+    bool mpo = false;
+    if (SUCCEEDED(out->QueryInterface(IID_IDXGIOutput2_local, &out2)) && out2) {
+        using SupportsOverlaysFn = BOOL(STDMETHODCALLTYPE*)(void*);
+        auto** vtbl = *reinterpret_cast<void***>(out2);
+        auto fn = reinterpret_cast<SupportsOverlaysFn>(vtbl[23]);
+        mpo = (fn(out2) != FALSE);
+        static_cast<IUnknown*>(out2)->Release();
+    }
+    return mpo;
+}
 
 struct CompositorStats {
     double dwmAvgMs = 0.0;
     double dwmP95Ms = 0.0;
     double dwmMaxMs = 0.0;
     double dwmHz = 0.0;
+    double dwmTargetHz = 0.0;       // Effective DWM clock target (for stall ratio)
     double vblankAvgMs = 0.0;
     double vblankHz = 0.0;
-    uint32_t displayModeHz = 0;
-    bool mpoSupported = false;
+    uint32_t primaryDisplayHz = 0;  // Primary monitor refresh rate
+    uint32_t maxDisplayHz = 0;      // Highest active monitor refresh rate across all displays
+    uint32_t activeDisplays = 0;
+    uint32_t mpoOutputs = 0;
+    uint32_t totalOutputs = 0;
+    bool mpoSupported = false;      // MPO state on the highest-Hz active display
     bool valid = false;
 };
 
@@ -732,41 +971,102 @@ public:
     }
 
 private:
-    void loop() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        DEVMODEW dm{};
-        dm.dmSize = sizeof(dm);
-        uint32_t modeHz = 60;
-        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 0) {
-            modeHz = dm.dmDisplayFrequency;
+    struct DxgiProbeState {
+        IDXGIFactory1* factory = nullptr;
+        IDXGIOutput* output = nullptr;
+        std::wstring boundDevice;
+        bool mpoSupported = false;
+        uint32_t mpoOutputs = 0;
+        uint32_t totalOutputs = 0;
+
+        void release() {
+            if (output) { output->Release(); output = nullptr; }
+            if (factory) { factory->Release(); factory = nullptr; }
+            boundDevice.clear();
+            mpoSupported = false;
+            mpoOutputs = 0;
+            totalOutputs = 0;
         }
 
-        IDXGIFactory1* factory = nullptr;
-        IDXGIAdapter1* adapter = nullptr;
-        IDXGIOutput* output = nullptr;
-        bool mpo = false;
-        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) && factory) {
-            if (SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && adapter) {
-                if (SUCCEEDED(adapter->EnumOutputs(0, &output)) && output) {
-                    static const GUID IID_IDXGIOutput2_local =
-                        {0x595e39d1, 0x2724, 0x4663, {0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64}};
-                    void* out2 = nullptr;
-                    if (SUCCEEDED(output->QueryInterface(IID_IDXGIOutput2_local, &out2)) && out2) {
-                        using SupportsOverlaysFn = BOOL(STDMETHODCALLTYPE*)(void*);
-                        auto** vtbl = *reinterpret_cast<void***>(out2);
-                        auto fn = reinterpret_cast<SupportsOverlaysFn>(vtbl[23]);
-                        mpo = (fn(out2) != FALSE);
-                        static_cast<IUnknown*>(out2)->Release();
+        void acquire(const DisplayTopology& disp) {
+            release();
+            if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory) {
+                return;
+            }
+            std::wstring wantMax = to_lower(disp.maxHzDeviceName);
+            std::wstring wantPri = to_lower(disp.primaryDeviceName);
+            IDXGIOutput* priFallback = nullptr;
+            IDXGIOutput* anyFallback = nullptr;
+            bool priMpo = false;
+            bool anyMpo = false;
+
+            for (UINT aIdx = 0; ; ++aIdx) {
+                IDXGIAdapter1* adapter = nullptr;
+                if (FAILED(factory->EnumAdapters1(aIdx, &adapter)) || !adapter) break;
+                for (UINT oIdx = 0; ; ++oIdx) {
+                    IDXGIOutput* out = nullptr;
+                    if (FAILED(adapter->EnumOutputs(oIdx, &out)) || !out) break;
+                    DXGI_OUTPUT_DESC desc{};
+                    if (SUCCEEDED(out->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                        totalOutputs++;
+                        bool mpo = query_output_mpo(out);
+                        if (mpo) mpoOutputs++;
+                        std::wstring dev = to_lower(desc.DeviceName);
+                        if (!output && !wantMax.empty() && dev == wantMax) {
+                            output = out;
+                            output->AddRef();
+                            boundDevice = disp.maxHzDeviceName;
+                            mpoSupported = mpo;
+                        } else if (!priFallback && !wantPri.empty() && dev == wantPri) {
+                            priFallback = out;
+                            priFallback->AddRef();
+                            priMpo = mpo;
+                        } else if (!anyFallback) {
+                            anyFallback = out;
+                            anyFallback->AddRef();
+                            anyMpo = mpo;
+                        }
                     }
+                    out->Release();
+                }
+                adapter->Release();
+            }
+
+            if (!output) {
+                if (priFallback) {
+                    output = priFallback;
+                    priFallback = nullptr;
+                    boundDevice = disp.primaryDeviceName;
+                    mpoSupported = priMpo;
+                } else if (anyFallback) {
+                    output = anyFallback;
+                    anyFallback = nullptr;
+                    boundDevice = disp.maxHzDeviceName;
+                    mpoSupported = anyMpo;
                 }
             }
+            if (priFallback) priFallback->Release();
+            if (anyFallback) anyFallback->Release();
         }
+    };
+
+    void loop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+        DxgiProbeState dxgi{};
+        DisplayTopology disp = probe_active_displays();
+        dxgi.acquire(disp);
+        bool observedFastDwmClock = false;
 
         while (running_.load()) {
-            // Re-read current refresh rate in case user switched modes
-            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 0) {
-                modeHz = dm.dmDisplayFrequency;
+            // Re-read all active displays in case user switched refresh rates or plugged/unplugged a monitor
+            disp = probe_active_displays();
+            if (!dxgi.output || to_lower(dxgi.boundDevice) != to_lower(disp.maxHzDeviceName)) {
+                dxgi.acquire(disp);
+                observedFastDwmClock = false;
             }
+
+            double composeHz = query_dwm_compose_hz();
 
             std::vector<double> dwmSamples;
             dwmSamples.reserve(160);
@@ -784,23 +1084,34 @@ private:
             }
 
             std::vector<double> vbSamples;
-            if (output) {
+            bool vblankFailed = false;
+            if (dxgi.output) {
                 vbSamples.reserve(48);
                 double vbStart = qpc_now_ms();
                 while (running_.load() && (qpc_now_ms() - vbStart) < 140.0 && vbSamples.size() < 36) {
                     double t0 = qpc_now_ms();
-                    if (SUCCEEDED(output->WaitForVBlank())) {
+                    if (SUCCEEDED(dxgi.output->WaitForVBlank())) {
                         double dt = qpc_now_ms() - t0;
                         if (dt > 0.5 && dt < 100.0) vbSamples.push_back(dt);
                     } else {
+                        vblankFailed = true;
                         break;
                     }
                 }
             }
+            if (vblankFailed) {
+                // Re-enumerate on next cycle (handles DWM restart, TDR, or display hotplug)
+                dxgi.release();
+            }
 
             CompositorStats st{};
-            st.mpoSupported = mpo;
-            st.displayModeHz = modeHz;
+            st.mpoSupported = dxgi.mpoSupported;
+            st.mpoOutputs = dxgi.mpoOutputs;
+            st.totalOutputs = dxgi.totalOutputs;
+            st.primaryDisplayHz = disp.primaryHz;
+            st.maxDisplayHz = disp.maxHz;
+            st.activeDisplays = disp.activeDisplays;
+
             if (!dwmSamples.empty()) {
                 std::sort(dwmSamples.begin(), dwmSamples.end());
                 double sum = 0;
@@ -817,6 +1128,22 @@ private:
                 st.vblankAvgMs = sum / vbSamples.size();
                 st.vblankHz = (st.vblankAvgMs > 0.0) ? (1000.0 / st.vblankAvgMs) : 0.0;
             }
+
+            // Determine the true DWM composition clock target so mixed-Hz multi-monitor setups
+            // (e.g. 60Hz primary + 240Hz secondary) never false-alarm when DwmFlush() ticks at
+            // the primary monitor's cadence, while still catching stalls at 240Hz if DWM ticks at 240Hz.
+            if (st.valid && disp.maxHz > disp.primaryHz && st.dwmHz > disp.primaryHz * 1.15) {
+                observedFastDwmClock = true;
+            }
+            if (composeHz >= 20.0) {
+                st.dwmTargetHz = composeHz;
+                if (observedFastDwmClock && disp.maxHz > st.dwmTargetHz * 1.15) {
+                    st.dwmTargetHz = static_cast<double>(disp.maxHz);
+                }
+            } else {
+                st.dwmTargetHz = static_cast<double>(observedFastDwmClock ? disp.maxHz : disp.primaryHz);
+            }
+
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 stats_ = st;
@@ -824,9 +1151,7 @@ private:
             Sleep(lowOverhead_.load() ? 2500 : 180);
         }
 
-        if (output) output->Release();
-        if (adapter) adapter->Release();
-        if (factory) factory->Release();
+        dxgi.release();
     }
 
     std::atomic<bool> lowOverhead_{false};
@@ -1029,7 +1354,8 @@ public:
                             << ", Prio " << t2.priority << ") @ " << std::fixed << std::setprecision(1) << tPct << "%";
                         sum.hotRunaways.push_back(oss.str());
 
-                        if (!cfg_.monitorOnly && !cfg_.paused && streak >= cfg_.runawayTicksBeforeDemote) {
+                        if (!cfg_.monitorOnly && !cfg_.paused.load() && streak >= cfg_.runawayTicksBeforeDemote &&
+                            !accessDeniedPids_.count(pid) && !accessDeniedTids_.count(tid)) {
                             if (demote_runaway_thread(tid, p2.name, pid, t2.priority, tPct)) {
                                 totalNeutralized_++;
                             }
@@ -1040,15 +1366,22 @@ public:
                 }
             }
 
-            if (cfg_.monitorOnly || cfg_.paused || isExcluded) continue;
+            if (cfg_.monitorOnly || cfg_.paused.load() || isExcluded) continue;
             if (accessDeniedPids_.count(pid)) continue;
 
             // 1. WDDM GPU Priority Shield
             if (cfg_.enforceGpuPriorities && fnSetGpuPrio_) {
                 if (p2.lowerName == L"dwm.exe") {
                     ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME, p2.name);
-                } else if (pid != fgPid && cfg_.lowGpuPrioProcs.count(p2.lowerName)) {
-                    ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL, p2.name);
+                } else if (cfg_.lowGpuPrioProcs.count(p2.lowerName)) {
+                    if (pid != fgPid) {
+                        ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL, p2.name);
+                    } else {
+                        auto git = gpuPrioApplied_.find(pid);
+                        if (git != gpuPrioApplied_.end() && git->second == (int)D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) {
+                            ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL, p2.name);
+                        }
+                    }
                 }
             }
 
@@ -1088,12 +1421,24 @@ public:
             if (!aliveTids.count(it->first)) it = runawayStreaks_.erase(it);
             else ++it;
         }
+        for (auto it = accessDeniedTids_.begin(); it != accessDeniedTids_.end(); ) {
+            if (!aliveTids.count(*it)) it = accessDeniedTids_.erase(it);
+            else ++it;
+        }
         for (auto it = gpuPrioApplied_.begin(); it != gpuPrioApplied_.end(); ) {
             if (!alivePids.count(it->first)) it = gpuPrioApplied_.erase(it);
             else ++it;
         }
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
             if (!alivePids.count(it->first)) it = affinityApplied_.erase(it);
+            else ++it;
+        }
+        for (auto it = originalAffinity_.begin(); it != originalAffinity_.end(); ) {
+            if (!alivePids.count(it->first)) it = originalAffinity_.erase(it);
+            else ++it;
+        }
+        for (auto it = powerThrottleDisabledPids_.begin(); it != powerThrottleDisabledPids_.end(); ) {
+            if (!alivePids.count(*it)) it = powerThrottleDisabledPids_.erase(it);
             else ++it;
         }
         for (auto it = accessDeniedPids_.begin(); it != accessDeniedPids_.end(); ) {
@@ -1105,7 +1450,9 @@ public:
 
         // 5. DWM Collapse Detection & Auto-Heal
         bool dwmCollapsed = false;
-        double refHz = (comp.displayModeHz > 30) ? static_cast<double>(comp.displayModeHz) : comp.vblankHz;
+        double refHz = (comp.dwmTargetHz > 30.0)
+            ? comp.dwmTargetHz
+            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
         if (comp.valid && refHz > 30.0) {
             double ratio = comp.dwmHz / refHz;
             if (sum.dwmHotTidCpuPct >= cfg_.dwmHealCpuThreshold && ratio < cfg_.dwmHealHzRatio) {
@@ -1116,7 +1463,7 @@ public:
         else dwmBadStreak_ = std::max(0, dwmBadStreak_ - 1);
         sum.dwmBadStreak = dwmBadStreak_;
 
-        if (!cfg_.monitorOnly && !cfg_.paused && cfg_.autoHealDwm &&
+        if (!cfg_.monitorOnly && !cfg_.paused.load() && cfg_.autoHealDwm &&
             dwmBadStreak_ >= cfg_.dwmHealTicks && sum.dwmPid != 0) {
             log("AUTO-HEAL: DWM stalled (" + std::to_string((int)comp.dwmHz) + "Hz / " +
                 std::to_string((int)refHz) + "Hz, hotTID=" + std::to_string((int)sum.dwmHotTidCpuPct) +
@@ -1125,6 +1472,8 @@ public:
                 dwmBadStreak_ = 0;
                 gpuPrioApplied_.clear();
                 affinityApplied_.clear();
+                originalAffinity_.clear();
+                powerThrottleDisabledPids_.clear();
             }
         }
 
@@ -1138,6 +1487,8 @@ public:
         if (ok) {
             gpuPrioApplied_.clear();
             affinityApplied_.clear();
+            originalAffinity_.clear();
+            powerThrottleDisabledPids_.clear();
             dwmBadStreak_ = 0;
         }
         return ok;
@@ -1150,11 +1501,17 @@ public:
             if (!h) continue;
             DWORD_PTR pm = 0, sm = 0;
             if (GetProcessAffinityMask(h, &pm, &sm) && sm != 0) {
-                SetProcessAffinityMask(h, sm);
+                DWORD_PTR restoreMask = sm;
+                auto oit = originalAffinity_.find(pid);
+                if (oit != originalAffinity_.end() && (oit->second & sm) != 0) {
+                    restoreMask = oit->second & sm;
+                }
+                SetProcessAffinityMask(h, restoreMask);
             }
             CloseHandle(h);
         }
         affinityApplied_.clear();
+        originalAffinity_.clear();
     }
 
     TickSummary last_summary() const {
@@ -1204,7 +1561,10 @@ private:
 
     bool demote_runaway_thread(uint32_t tid, const std::wstring& procName, uint32_t pid, int prio, double pct) {
         HANDLE hT = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid);
-        if (!hT) return false;
+        if (!hT) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) accessDeniedTids_.insert(tid);
+            return false;
+        }
         BOOL ok = SetThreadPriority(hT, THREAD_PRIORITY_BELOW_NORMAL);
         CloseHandle(hT);
         if (ok) {
@@ -1228,7 +1588,9 @@ private:
         CloseHandle(h);
         if (nt == 0) {
             gpuPrioApplied_[pid] = (int)target;
-            const char* label = (target == D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME) ? "REALTIME(5)" : "BELOW_NORMAL(1)";
+            const char* label = "NORMAL(2)";
+            if (target == D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME) label = "REALTIME(5)";
+            else if (target == D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) label = "BELOW_NORMAL(1)";
             log("WDDM GPU Priority: " + wide_to_utf8(procName) + " (PID " + std::to_string(pid) + ") -> " + label);
         }
     }
@@ -1244,6 +1606,9 @@ private:
             DWORD_PTR effective = mask & sysMask;
             if (effective != 0 && procMask != effective) {
                 if (SetProcessAffinityMask(h, effective)) {
+                    if (!originalAffinity_.count(pid)) {
+                        originalAffinity_[pid] = procMask;
+                    }
                     affinityApplied_[pid] = mask;
                     std::ostringstream oss;
                     oss << "Core Lane [" << (isInteractive ? "DWM-RESERVED" : "WORKLOAD") << "]: "
@@ -1258,14 +1623,16 @@ private:
     }
 
     void disable_power_throttling(uint32_t pid) {
-        if (!fnSetProcInfo_) return;
+        if (!fnSetProcInfo_ || powerThrottleDisabledPids_.count(pid)) return;
         HANDLE h = open_proc_cached(pid, PROCESS_SET_INFORMATION);
         if (!h) return;
         WCG_PROCESS_POWER_THROTTLING_STATE pts{};
         pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
         pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
         pts.StateMask = 0;
-        fnSetProcInfo_(h, ProcessPowerThrottling, &pts, sizeof(pts));
+        if (fnSetProcInfo_(h, ProcessPowerThrottling, &pts, sizeof(pts))) {
+            powerThrottleDisabledPids_.insert(pid);
+        }
         CloseHandle(h);
     }
 
@@ -1305,7 +1672,10 @@ private:
     std::unordered_map<uint32_t, int> runawayStreaks_;
     std::unordered_map<uint32_t, int> gpuPrioApplied_;
     std::unordered_map<uint32_t, DWORD_PTR> affinityApplied_;
+    std::unordered_map<uint32_t, DWORD_PTR> originalAffinity_;
+    std::unordered_set<uint32_t> powerThrottleDisabledPids_;
     std::unordered_set<uint32_t> accessDeniedPids_;
+    std::unordered_set<uint32_t> accessDeniedTids_;
     std::vector<ActionLogEntry> logs_;
     TickSummary lastSummary_{};
     int totalNeutralized_ = 0;
@@ -1548,31 +1918,61 @@ static void print_dashboard(
     if (clearScreen) std::cout << "\x1b[2J\x1b[H";
     std::cout << "==============================================================================\n";
     std::cout << "  WinCompositorGuard v" << APP_VERSION_A << "  |  "
-              << (cfg.monitorOnly ? "MONITOR-ONLY" : (cfg.paused ? "PAUSED" : "ACTIVE"))
+              << (cfg.monitorOnly ? "MONITOR-ONLY" : (cfg.paused.load() ? "PAUSED" : "ACTIVE"))
               << "  |  " << (elevated ? "ADMIN (SeDebug=" : "NON-ADMIN (SeDebug=")
               << (dbgPriv ? "ON)" : "OFF)") << "\n";
     std::cout << "==============================================================================\n";
+
+    std::string topoTag;
+    if (topo.multiGroup) {
+        topoTag = " [MULTI-GROUP: core-iso off]";
+    } else if (topo.isHybrid) {
+        topoTag = topo.usingECore ? " [HYBRID: E-core]" : " [HYBRID: P-core]";
+    } else if (topo.isAsymmetricX3d) {
+        topoTag = " [DUAL-CCD X3D: non-X3D " + std::to_string(topo.interactiveL3Mb) +
+                  "MB vs " + std::to_string(topo.vcacheL3Mb) + "MB L3]";
+    } else if (topo.ccdCount >= 2) {
+        topoTag = " [" + std::to_string(topo.ccdCount) + " CCDs: CCD" + std::to_string(topo.ccdCount - 1) + "]";
+    }
+
     std::cout << "  CPU Topology : " << topo.physicalCores << "P (" << topo.perfCores << " perf"
               << (topo.isHybrid ? (", " + std::to_string(topo.effCores) + " eff") : "") << ") / "
-              << topo.logicalProcessors << "L"
-              << (topo.isHybrid ? (topo.usingECore ? " [HYBRID: E-core]" : " [HYBRID: P-core]") : "")
+              << topo.logicalProcessors << "L" << topoTag
               << "  |  DWM Core: 0x" << std::hex << topo.interactiveLaneMask
               << "  |  Workload: 0x" << topo.workloadLaneMask << std::dec << "\n";
+
+    std::string mpoStr;
+    if (comp.totalOutputs > 1) {
+        mpoStr = std::to_string(comp.mpoOutputs) + "/" + std::to_string(comp.totalOutputs) + " displays";
+    } else {
+        mpoStr = comp.mpoSupported ? "ENABLED" : "DISABLED (DWM Full Composite)";
+    }
     std::cout << "  System Load  : " << std::fixed << std::setprecision(1) << sum.totalCpuPct
-              << "% total CPU  |  MPO Overlays: " << (comp.mpoSupported ? "ENABLED" : "DISABLED (DWM Full Composite)")
+              << "% total CPU  |  MPO Overlays: " << mpoStr
               << "  |  MMCSS Resp: " << read_mmcss_responsiveness() << "%\n";
+    if (comp.activeDisplays > 1) {
+        std::cout << "  Displays     : " << comp.activeDisplays << " active (primary "
+                  << comp.primaryDisplayHz << " Hz, max " << comp.maxDisplayHz << " Hz)\n";
+    }
 
     std::cout << "\n  [COMPOSITOR HEALTH]\n";
     if (comp.valid) {
-        double refHz = (comp.displayModeHz > 30) ? static_cast<double>(comp.displayModeHz) : comp.vblankHz;
+        double refHz = (comp.dwmTargetHz > 30.0)
+            ? comp.dwmTargetHz
+            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
         const char* health = "HEALTHY";
         if (refHz > 30.0 && comp.dwmHz < refHz * 0.45) health = "CRITICAL STALL";
         else if (refHz > 30.0 && comp.dwmHz < refHz * 0.80) health = "DEGRADED";
         std::cout << "    DwmFlush()      : " << std::setprecision(2) << comp.dwmAvgMs << " ms ("
-                  << std::setprecision(1) << comp.dwmHz << " Hz / " << comp.displayModeHz << " Hz mode)  p95="
-                  << comp.dwmP95Ms << " ms  max=" << comp.dwmMaxMs << " ms  [" << health << "]\n";
+                  << std::setprecision(1) << comp.dwmHz << " Hz / " << (int)std::lround(refHz)
+                  << " Hz clock)  p95=" << comp.dwmP95Ms << " ms  max=" << comp.dwmMaxMs
+                  << " ms  [" << health << "]\n";
         std::cout << "    WaitForVBlank() : " << std::setprecision(2) << comp.vblankAvgMs << " ms ("
-                  << std::setprecision(1) << comp.vblankHz << " Hz)\n";
+                  << std::setprecision(1) << comp.vblankHz << " Hz";
+        if (comp.activeDisplays > 1 && comp.maxDisplayHz > comp.primaryDisplayHz) {
+            std::cout << " on " << comp.maxDisplayHz << " Hz display";
+        }
+        std::cout << ")\n";
     } else {
         std::cout << "    DwmFlush()      : measuring...\n";
     }
@@ -1632,23 +2032,32 @@ static bool register_tray_icon_with_retry() {
 static void update_tray_icon_and_tip() {
     if (!g_tray || !g_tray->hwnd) return;
     auto comp = g_tray->compMon->snapshot();
-    auto sum = g_tray->engine->last_summary();
+
+    double refHz = (comp.dwmTargetHz > 30.0)
+        ? comp.dwmTargetHz
+        : static_cast<double>(comp.primaryDisplayHz);
 
     HICON icon = g_tray->iconGreen;
     const wchar_t* state = L"OK";
-    if (g_tray->cfg->paused) {
+    if (g_tray->cfg->paused.load()) {
         icon = g_tray->iconGray;
         state = L"PAUSED";
-    } else if (comp.valid && comp.displayModeHz > 30) {
-        double ratio = comp.dwmHz / static_cast<double>(comp.displayModeHz);
+    } else if (comp.valid && refHz > 30.0) {
+        double ratio = comp.dwmHz / refHz;
         if (ratio < 0.45) { icon = g_tray->iconRed; state = L"STALLED"; }
         else if (ratio < 0.80) { icon = g_tray->iconYellow; state = L"DEGRADED"; }
     }
 
     wchar_t tip[128]{};
     if (comp.valid) {
-        std::swprintf(tip, 128, L"WinCompositorGuard v%ls | DWM %.0f/%u Hz [%ls]",
-                      APP_VERSION_W, comp.dwmHz, comp.displayModeHz, state);
+        unsigned targetHz = (unsigned)std::lround(refHz > 0.0 ? refHz : (double)comp.maxDisplayHz);
+        if (comp.maxDisplayHz > targetHz + 2) {
+            std::swprintf(tip, 128, L"WinCompositorGuard v%ls | DWM %.0f/%u Hz (max %u Hz) [%ls]",
+                          APP_VERSION_W, comp.dwmHz, targetHz, comp.maxDisplayHz, state);
+        } else {
+            std::swprintf(tip, 128, L"WinCompositorGuard v%ls | DWM %.0f/%u Hz [%ls]",
+                          APP_VERSION_W, comp.dwmHz, targetHz, state);
+        }
     } else {
         std::swprintf(tip, 128, L"WinCompositorGuard v%ls | Starting... [%ls]", APP_VERSION_W, state);
     }
@@ -1679,14 +2088,22 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             auto comp = g_tray->compMon->snapshot();
             wchar_t hdr[128]{};
             if (comp.valid) {
-                std::swprintf(hdr, 128, L"DWM: %.1f / %u Hz (%.2f ms)",
-                              comp.dwmHz, comp.displayModeHz, comp.dwmAvgMs);
+                double refHz = (comp.dwmTargetHz > 30.0) ? comp.dwmTargetHz : static_cast<double>(comp.primaryDisplayHz);
+                unsigned targetHz = (unsigned)std::lround(refHz > 0.0 ? refHz : (double)comp.maxDisplayHz);
+                if (comp.maxDisplayHz > targetHz + 2) {
+                    std::swprintf(hdr, 128, L"DWM: %.1f / %u Hz (max %u Hz, %.2f ms)",
+                                  comp.dwmHz, targetHz, comp.maxDisplayHz, comp.dwmAvgMs);
+                } else {
+                    std::swprintf(hdr, 128, L"DWM: %.1f / %u Hz (%.2f ms)",
+                                  comp.dwmHz, targetHz, comp.dwmAvgMs);
+                }
             } else {
                 std::swprintf(hdr, 128, L"WinCompositorGuard v%ls", APP_VERSION_W);
             }
 
             AppendMenuW(menu, MF_STRING | MF_DISABLED, ID_MENU_STATUS, hdr);
             AppendMenuW(menu, MF_STRING, ID_MENU_DASHBOARD, L"Live Monitor");
+            AppendMenuW(menu, MF_STRING, ID_MENU_OPEN_CONFIG, L"Open Config");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
             AppendMenuW(menu, MF_STRING, ID_MENU_HEAL_DWM_NOW, L"Restart DWM");
@@ -1694,8 +2111,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
             bool autoStart = is_autostart_installed();
+            bool isPaused = g_tray->cfg->paused.load();
             AppendMenuW(menu, MF_STRING | (autoStart ? MF_CHECKED : 0), ID_MENU_AUTOSTART, L"Start with Windows");
-            AppendMenuW(menu, MF_STRING | (g_tray->cfg->paused ? MF_CHECKED : 0), ID_MENU_PAUSE, L"Pause");
+            AppendMenuW(menu, MF_STRING | (isPaused ? MF_CHECKED : 0), ID_MENU_PAUSE, L"Pause");
             AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, L"Exit");
 
             SetForegroundWindow(hwnd);
@@ -1706,6 +2124,12 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case ID_MENU_DASHBOARD: {
                     std::wstring self = get_self_exe_path();
                     ShellExecuteW(nullptr, L"open", self.c_str(), L"--monitor", nullptr, SW_SHOWNORMAL);
+                    break;
+                }
+                case ID_MENU_OPEN_CONFIG: {
+                    std::wstring cfgPath = get_config_path();
+                    write_default_config_if_missing(cfgPath);
+                    ShellExecuteW(nullptr, L"open", cfgPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     break;
                 }
                 case ID_MENU_AUTOSTART: {
@@ -1737,11 +2161,13 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     break;
                 }
-                case ID_MENU_PAUSE:
-                    g_tray->cfg->paused = !g_tray->cfg->paused;
-                    if (g_tray->cfg->paused) g_tray->engine->reset_all_affinities_on_exit();
+                case ID_MENU_PAUSE: {
+                    bool nextPaused = !g_tray->cfg->paused.load();
+                    g_tray->cfg->paused.store(nextPaused);
+                    if (nextPaused) g_tray->engine->reset_all_affinities_on_exit();
                     update_tray_icon_and_tip();
                     break;
+                }
                 case ID_MENU_EXIT:
                     g_stop.store(true);
                     PostQuitMessage(0);
