@@ -75,7 +75,7 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
 3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/GPU apps (Python/CUDA, Ollama, FFmpeg, virtual cameras, sensor tools) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
 4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority >= 15` for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core.
 5. **Shell and input-hook anti-demotion + compiler governor.** Prevents `sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ctfmon.exe`, and known global hotkey apps from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`rustc`, `clippy-driver`, `cargo`, `cl`, `lld`, `clang`, `msbuild`, `ninja`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
-6. **Multi-monitor DWM collapse auto-heal.** A low-overhead background probe scans all active displays via `EnumDisplayDevicesW`, enumerates all DXGI adapters/outputs for VBlank and MPO telemetry (targeting the highest-refresh-rate display and auto-recovering after display hotplug/TDR), and reads the live DWM composition clock via `DwmGetCompositionTimingInfo`. On mixed refresh-rate setups (e.g. 60 Hz primary + 240 Hz secondary), stall detection compares `DwmFlush()` against the true DWM clock target so there are zero false alarms. If `dwm.exe`'s hot thread stays above `88%` while composition drops below `35%` of its target clock for 12 seconds, the daemon restarts `dwm.exe` cleanly (Windows respawns a fresh compositor in ~300 ms without closing open apps) and reapplies `REALTIME` GPU priority and core affinity immediately.
+6. **Multi-monitor DWM collapse auto-heal.** A low-overhead background probe scans all active displays via `EnumDisplayDevicesW`, enumerates all DXGI adapters/outputs for VBlank and MPO telemetry (targeting the highest-refresh-rate display and auto-recovering after display hotplug/TDR), and reads the live DWM composition clock via `DwmGetCompositionTimingInfo`. On mixed refresh-rate setups (e.g. 60 Hz primary + 240 Hz secondary), stall detection compares `DwmFlush()` against the true DWM clock target so there are zero false alarms. If consecutive probes show the same DWM thread in the guard's Windows session at or above `88%` while composition stays below `35%` of its target clock for 12 seconds by default, the daemon verifies the process and thread identities and restarts the local compositor (Windows respawns a fresh compositor in ~300 ms without closing open apps) and reapplies `REALTIME` GPU priority and core affinity immediately.
 
 ## Install
 
@@ -122,6 +122,7 @@ On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorG
 isolate_interactive_core = 1
 prefer_e_core = 0
 auto_heal_dwm = 1
+dwm_heal_seconds = 12
 neutralize_runaway_prio15 = 1
 enforce_gpu_priorities = 1
 protect_shell_and_hooks = 1
