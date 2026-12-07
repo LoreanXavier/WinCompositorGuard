@@ -1,5 +1,5 @@
 # One-line installer / updater for WinCompositorGuard.
-# See README.md for the disable-and-reboot procedure for releases through v1.0.2.
+# See README.md for migration from the legacy task used through v1.1.0.
 # Usage:
 #   irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
@@ -7,14 +7,19 @@ $ErrorActionPreference = 'Stop'
 $repo = 'LoreanXavier/WinCompositorGuard'
 Write-Host "Fetching latest release metadata from github.com/$repo..."
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'WinCompositorGuard-Installer' }
-if ($release.tag_name -notmatch '^v?(\d+\.\d+\.\d+)$' -or [version]$Matches[1] -le [version]'1.0.2') {
-    throw "Release $($release.tag_name) predates the protected installer. Use a newer release or build the updated source."
+if ($release.tag_name -notmatch '\Av?([0-9]+\.[0-9]+\.[0-9]+)\z' -or [version]$Matches[1] -le [version]'1.1.0') {
+    throw "Release $($release.tag_name) is ineligible for protected setup. Use a protected release newer than v1.1.0 or build the updated source."
 }
 
 $asset = $release.assets | Where-Object { $_.name -eq 'WinCompositorGuard.exe' } | Select-Object -First 1
 $sumAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
 if (-not $asset -or -not $sumAsset) {
     throw "Release $($release.tag_name) must contain WinCompositorGuard.exe and SHA256SUMS.txt."
+}
+$assetBase = "https://github.com/$repo/releases/download/$($release.tag_name)"
+if ($asset.browser_download_url -cne "$assetBase/WinCompositorGuard.exe" -or
+    $sumAsset.browser_download_url -cne "$assetBase/SHA256SUMS.txt") {
+    throw 'The release asset URLs must point to the named assets of the selected GitHub release.'
 }
 $sumResponse = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing
 $sums = if ($sumResponse.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($sumResponse.Content) } else { [string]$sumResponse.Content }
@@ -112,7 +117,7 @@ try {
             5 { throw 'Setup could not stage the executable. Check the source and the protected WinCompositorGuard folder in Program Files, then retry.' }
             6 { throw 'Setup could not register the protected logon task. Check Task Scheduler and retry.' }
             7 { throw 'Setup registered the logon task but Task Scheduler did not accept the launch request. Try starting WinCompositorGuard Protected in Task Scheduler.' }
-            9 { throw 'Setup could not disable the existing logon tasks. Check Task Scheduler and retry.' }
+            9 { throw 'Setup could not disable the existing logon tasks or retire the legacy registration. Check Task Scheduler and retry.' }
             10 { throw 'Setup could not remove the failed logon task. Check WinCompositorGuard Protected in Task Scheduler.' }
         }
         throw "WinCompositorGuard --install failed with exit code $($p.ExitCode)."

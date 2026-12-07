@@ -4,10 +4,15 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <winternl.h>
 #include <dwmapi.h>
 #include <dxgi.h>
@@ -20,8 +25,11 @@
 #include "protected_install.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <string_view>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -43,7 +51,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.0.2
+// WinCompositorGuard v1.1.0
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -52,13 +60,13 @@
 //   - WDDM kernel GPU priority enforcement (D3DKMTSetProcessSchedulingPriorityClass)
 //   - Surgical runaway Priority >= 15 thread neutralizer
 //   - Shell & global WH_KEYBOARD_LL/WH_MOUSE_LL anti-demotion protection
-//   - Optional automatic DWM leak/collapse recovery
+//   - Session-local automatic DWM leak/collapse recovery
 //   - Zero DLL injection, zero kernel drivers, anti-cheat safe
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.2";
-inline constexpr const char*    APP_VERSION_A    = "1.0.2";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.0";
+inline constexpr const char*    APP_VERSION_A    = "1.1.0";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
 using UniqueHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
@@ -77,8 +85,8 @@ constexpr UINT ID_MENU_HEAL_DWM_NOW    = 2008;
 constexpr UINT ID_MENU_OPEN_CONFIG     = 2009;
 constexpr UINT ID_MENU_PAUSE           = 2010;
 constexpr UINT ID_MENU_EXIT            = 2011;
-constexpr UINT ID_MENU_AUTOUPDATE      = 2012;
 constexpr UINT ID_MENU_CHECK_UPDATE    = 2013;
+constexpr UINT ID_MENU_RELOAD_CONFIG   = 2014;
 
 inline constexpr const wchar_t* GITHUB_REPO_W = L"LoreanXavier/WinCompositorGuard";
 inline constexpr const wchar_t* TRAY_WND_CLASS = L"WinCompositorGuardTrayWnd";
@@ -347,6 +355,21 @@ private:
     bool active_ = false;
 };
 
+static bool start_as_normal_user(HANDLE token, const std::wstring& image, const std::wstring& args) {
+    wchar_t system[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH || image.empty()) return false;
+    std::wstring command = L"\"" + image + L"\" " + args;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessWithTokenW(token, 0, image.c_str(), command.data(), 0, nullptr, system,
+                                 &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
 static bool enable_privilege(const wchar_t* privName) {
     HANDLE hToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) return false;
@@ -405,10 +428,22 @@ struct CpuTopology {
     bool usingECore = false;
     bool isAsymmetricX3d = false;
     bool multiGroup = false;
+    bool customOverride = false;
     DWORD_PTR fullMask = 0;
     DWORD_PTR interactiveLaneMask = 0; // Reserved physical core for DWM + input
     DWORD_PTR workloadLaneMask = 0;    // Remaining cores for games/apps/compilers
 };
+
+static void apply_topology_override(CpuTopology& topo, DWORD_PTR customMask) {
+    if (customMask == 0 || topo.multiGroup || topo.fullMask == 0) return;
+    DWORD_PTR eff = customMask & topo.fullMask;
+    DWORD_PTR rest = topo.fullMask & ~eff;
+    if (eff != 0 && rest != 0) {
+        topo.interactiveLaneMask = eff;
+        topo.workloadLaneMask = rest;
+        topo.customOverride = true;
+    }
+}
 
 struct RawCoreEntry {
     DWORD_PTR mask = 0;
@@ -671,30 +706,33 @@ struct GuardConfig {
         L"smss.exe", L"wininit.exe", L"services.exe", L"lsass.exe", L"winlogon.exe"
     };
 
-    // Background compilers / build tools automatically throttled to IDLE + EcoQoS
+    // Background compilers / build tools automatically throttled to IDLE + EcoQoS (editable in config.ini)
     std::unordered_set<std::wstring> compilerThrottleProcs = {
-        L"rustc.exe", L"clippy-driver.exe", L"cargo.exe", L"cl.exe",
-        L"link.exe", L"lld.exe", L"lld-link.exe", L"gcc.exe", L"g++.exe",
-        L"clang.exe", L"clang++.exe", L"msbuild.exe", L"ninja.exe",
-        L"nasm.exe", L"vctip.exe", L"build-script-build.exe"
+        L"rustc.exe", L"cargo.exe", L"cl.exe", L"link.exe", L"lld.exe",
+        L"lld-link.exe", L"gcc.exe", L"g++.exe", L"clang.exe", L"clang++.exe",
+        L"msbuild.exe", L"ninja.exe"
     };
 
-    // Background GPU/compute/sensor apps capped to BELOW_NORMAL WDDM GPU scheduling (when not foreground)
+    // Background compute/transcode apps capped to BELOW_NORMAL WDDM GPU priority when unfocused (editable in config.ini)
     std::unordered_set<std::wstring> lowGpuPrioProcs = {
         L"python.exe", L"pythonw.exe", L"ollama.exe", L"llama-server.exe",
-        L"ffmpeg.exe", L"handbrakecli.exe", L"hwinfo64.exe", L"hwinfo32.exe",
-        L"iriunwebcam.exe", L"nvcontainer.exe"
+        L"ffmpeg.exe", L"handbrakecli.exe"
     };
 
-    // Processes whose priority must never drop below Normal (shell + common global hook holders)
+    // Core Windows shell processes + optional user global-hook apps protected from Idle demotion
     std::unordered_set<std::wstring> hookProtectedProcs = {
         L"sihost.exe", L"explorer.exe", L"textinputhost.exe",
-        L"shellexperiencehost.exe", L"ctfmon.exe", L"autohotkey.exe",
-        L"autohotkey64.exe", L"discord.exe", L"gravecord.exe", L"vesktop.exe"
+        L"shellexperiencehost.exe", L"ctfmon.exe"
     };
 
     // User-defined exclusions (never touch affinity or priority)
     std::unordered_set<std::wstring> excludedProcs;
+
+    // Optional manual DWM core mask override (0 = automatic topology detection)
+    DWORD_PTR customDwmCoreMask = 0;
+
+    // Processes that automatically pause core isolation while running (e.g. blender.exe, cinebench.exe)
+    std::unordered_set<std::wstring> autoPauseProcs;
 };
 
 static std::wstring get_config_path() {
@@ -714,6 +752,14 @@ static void parse_csv_into(const std::wstring& val, std::unordered_set<std::wstr
     }
 }
 
+static void ensure_core_shell_hook_protection(std::unordered_set<std::wstring>& dst) {
+    dst.insert(L"sihost.exe");
+    dst.insert(L"explorer.exe");
+    dst.insert(L"textinputhost.exe");
+    dst.insert(L"shellexperiencehost.exe");
+    dst.insert(L"ctfmon.exe");
+}
+
 static bool write_default_config_if_missing(const std::wstring& path) {
     if (path.empty()) return false;
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
@@ -722,9 +768,11 @@ static bool write_default_config_if_missing(const std::wstring& path) {
     const UniqueHandle file(handle, CloseHandle);
     constexpr char defaults[] =
         "# WinCompositorGuard configuration\n"
-        "# Restart WinCompositorGuard or toggle from the tray menu after editing.\n\n"
+        "# Click 'Reload Config' in the tray menu (or restart) after editing.\n\n"
         "isolate_interactive_core = 1\n"
         "prefer_e_core = 0\n"
+        "# Set to 'auto' or a hex CPU mask (e.g. 0xC000) to override DWM core selection\n"
+        "dwm_core_mask = auto\n"
         "auto_heal_dwm = 1\n"
         "dwm_heal_seconds = 12\n"
         "neutralize_runaway_prio15 = 1\n"
@@ -733,13 +781,17 @@ static bool write_default_config_if_missing(const std::wstring& path) {
         "throttle_compilers = 1\n"
         "auto_isolate_cpu_pct = 12\n"
         "auto_isolate_private_mb = 512\n"
-        "runaway_thread_cpu_pct = 65\n"
+        "runaway_thread_cpu_pct = 65\n\n"
         "# Comma-separated process names to never modify (e.g. obs64.exe,ableton.exe)\n"
         "excluded_processes =\n"
-        "# Extra processes to cap at BELOW_NORMAL WDDM GPU priority when unfocused\n"
-        "extra_low_gpu_processes =\n"
-        "# Extra processes with global keyboard/mouse hooks to protect from Idle demotion\n"
-        "extra_hook_protected =\n";
+        "# Automatically pause core isolation while any of these run (e.g. blender.exe,cinebench.exe)\n"
+        "auto_pause_processes =\n"
+        "# Editable list of background compilers throttled to IDLE + EcoQoS\n"
+        "compiler_processes = rustc.exe,cargo.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe\n"
+        "# Editable list of unfocused compute/transcode apps capped to BELOW_NORMAL WDDM GPU priority\n"
+        "low_gpu_processes = python.exe,pythonw.exe,ollama.exe,llama-server.exe,ffmpeg.exe,handbrakecli.exe\n"
+        "# Extra user apps with global keyboard/mouse hooks to protect from Idle demotion (e.g. discord.exe,autohotkey64.exe)\n"
+        "hook_protected_processes =\n";
     DWORD written = 0;
     if (WriteFile(file.get(), defaults, sizeof(defaults) - 1, &written, nullptr) &&
         written == sizeof(defaults) - 1) return true;
@@ -748,20 +800,7 @@ static bool write_default_config_if_missing(const std::wstring& path) {
     return false;
 }
 
-static void load_config_file(GuardConfig& cfg) {
-    const ProfileAccess profile;
-    if (!profile) return;
-    const auto path = get_config_path();
-    if (!write_default_config_if_missing(path)) return;
-    const auto config = protected_install::open_file(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-    if (!config || !protected_install::ordinary_object(config.get(), false)) return;
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(config.get(), &size) || size.QuadPart > 1024 * 1024) return;
-    std::string contents(static_cast<size_t>(size.QuadPart), '\0');
-    DWORD read = 0;
-    if (!ReadFile(config.get(), contents.data(), static_cast<DWORD>(contents.size()), &read, nullptr)) return;
-    contents.resize(read);
-    std::istringstream f(contents);
+static void parse_config(std::istream& f, GuardConfig& cfg) {
     std::string line;
     while (std::getline(f, line)) {
         std::wstring wl = trim_w(utf8_to_wide(line));
@@ -774,6 +813,18 @@ static void load_config_file(GuardConfig& cfg) {
         try {
             if (key == L"isolate_interactive_core") cfg.isolateInteractiveCore = asBool();
             else if (key == L"prefer_e_core") cfg.preferECore = asBool();
+            else if (key == L"dwm_core_mask") {
+                std::wstring lv = to_lower(val);
+                if (lv.empty() || lv == L"auto" || lv == L"0") {
+                    cfg.customDwmCoreMask = 0;
+                } else {
+                    size_t parsed = 0;
+                    unsigned long long mask = std::stoull(val, &parsed, 0);
+                    if (parsed == val.size() && mask != 0) {
+                        cfg.customDwmCoreMask = static_cast<DWORD_PTR>(mask);
+                    }
+                }
+            }
             else if (key == L"auto_heal_dwm") cfg.autoHealDwm = asBool();
             else if (key == L"dwm_heal_seconds") {
                 size_t parsed = 0;
@@ -789,11 +840,53 @@ static void load_config_file(GuardConfig& cfg) {
             else if (key == L"auto_isolate_cpu_pct") cfg.autoIsolateCpuPct = std::stod(val);
             else if (key == L"auto_isolate_private_mb") cfg.autoIsolatePrivMb = std::stod(val);
             else if (key == L"runaway_thread_cpu_pct") cfg.runawayThreadCpuPct = std::stod(val);
-            else if (key == L"excluded_processes") parse_csv_into(val, cfg.excludedProcs);
+            else if (key == L"excluded_processes") {
+                cfg.excludedProcs.clear();
+                parse_csv_into(val, cfg.excludedProcs);
+            }
+            else if (key == L"auto_pause_processes") {
+                cfg.autoPauseProcs.clear();
+                parse_csv_into(val, cfg.autoPauseProcs);
+            }
+            else if (key == L"compiler_processes") {
+                cfg.compilerThrottleProcs.clear();
+                parse_csv_into(val, cfg.compilerThrottleProcs);
+            }
+            else if (key == L"low_gpu_processes") {
+                cfg.lowGpuPrioProcs.clear();
+                parse_csv_into(val, cfg.lowGpuPrioProcs);
+            }
+            else if (key == L"hook_protected_processes") {
+                cfg.hookProtectedProcs.clear();
+                ensure_core_shell_hook_protection(cfg.hookProtectedProcs);
+                parse_csv_into(val, cfg.hookProtectedProcs);
+            }
+            // Legacy additive keys kept for backwards compatibility with v1.0.x config.ini
             else if (key == L"extra_low_gpu_processes") parse_csv_into(val, cfg.lowGpuPrioProcs);
             else if (key == L"extra_hook_protected") parse_csv_into(val, cfg.hookProtectedProcs);
         } catch (...) {}
     }
+}
+
+static bool load_config_file(GuardConfig& cfg) {
+    std::string contents;
+    {
+        const ProfileAccess profile;
+        if (!profile) return false;
+        const auto path = get_config_path();
+        if (!write_default_config_if_missing(path)) return false;
+        const auto config = protected_install::open_file(path, GENERIC_READ, FILE_SHARE_READ, 0);
+        if (!config || !protected_install::ordinary_object(config.get(), false)) return false;
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(config.get(), &size) || size.QuadPart < 0 || size.QuadPart > 1024 * 1024) return false;
+        contents.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(config.get(), contents.data(), static_cast<DWORD>(contents.size()), &read, nullptr) ||
+            read != contents.size()) return false;
+    }
+    std::istringstream config(std::move(contents));
+    parse_config(config, cfg);
+    return true;
 }
 
 static bool open_user_config() {
@@ -817,15 +910,7 @@ static bool open_user_config() {
     const UINT length = GetSystemDirectoryW(system, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
     const std::wstring editor = std::wstring(system) + L"\\notepad.exe";
-    std::wstring command = L"\"" + editor + L"\" \"" + config + L"\"";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessWithTokenW(token.get(), 0, editor.c_str(), command.data(), 0, nullptr, system,
-                                 &startup, &process)) return false;
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return true;
+    return start_as_normal_user(token.get(), editor, L"\"" + config + L"\"");
 }
 
 // ---------------------------------------------------------------------------
@@ -877,7 +962,7 @@ enum class MaintenanceAccess { Ready = 0, NoShutdownChannel = 2, UncleanShutdown
 struct LifecycleNames {
     const wchar_t* maintenance = L"Global\\WinCompositorGuard_Maintenance_v2";
     const wchar_t* publication = L"Global\\WinCompositorGuard_Publication_v2";
-    const wchar_t* daemon = MUTEX_NAME; // Also held by releases through v1.0.2.
+    const wchar_t* daemon = MUTEX_NAME; // Also held by legacy releases through v1.1.0.
     const wchar_t* shutdown = L"Global\\WinCompositorGuard_Shutdown_v2";
 };
 
@@ -935,6 +1020,34 @@ private:
     UniqueHandle request_;
 };
 
+static bool request_legacy_tray_shutdown() {
+    const HWND window = FindWindowW(TRAY_WND_CLASS, APP_NAME);
+    DWORD pid = 0;
+    if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId()) return false;
+    const UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid), CloseHandle);
+    HANDLE rawToken = nullptr;
+    if (!process || !OpenProcessToken(process.get(), TOKEN_QUERY, &rawToken)) return false;
+    const UniqueHandle token(rawToken, CloseHandle);
+    TOKEN_ELEVATION elevation{};
+    if (!query_token(token.get(), TokenElevation, elevation) || !elevation.TokenIsElevated ||
+        token_integrity(token.get()) < SECURITY_MANDATORY_HIGH_RID) return false;
+    const auto sid = protected_install::current_user_sid();
+    const auto user = query_token(token.get(), TokenUser);
+    if (sid.empty() || user.empty()) return false;
+    PSID rawSid = nullptr;
+    if (!ConvertStringSidToSidW(sid.c_str(), &rawSid)) return false;
+    const protected_install::Local ownSid(rawSid, LocalFree);
+    if (!EqualSid(ownSid.get(), reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid)) return false;
+    wchar_t image[MAX_PATH]{};
+    DWORD length = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process.get(), 0, image, &length) ||
+        CompareStringOrdinal(std::filesystem::path(image).filename().c_str(), -1,
+                             protected_install::executable, -1, TRUE) != CSTR_EQUAL) return false;
+    DWORD currentPid = 0;
+    return GetWindowThreadProcessId(window, &currentPid) && currentPid == pid &&
+           WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT && PostMessageW(window, WM_CLOSE, 0, 0);
+}
+
 // Keep maintenance serialized through shutdown and task/file changes. Startup
 // takes the same gate, but daemon teardown only takes the publication mutex.
 template <class Prepare = bool (*)()>
@@ -963,13 +1076,20 @@ static MaintenanceAccess acquire_daemon_for_maintenance(
         UniqueHandle request(OpenEventW(EVENT_MODIFY_STATE, FALSE, names.shutdown), CloseHandle);
         if (!request) {
             if (GetLastError() != ERROR_FILE_NOT_FOUND) return MaintenanceAccess::Unavailable;
-            // A legacy daemon can exit independently of publication.
+            // A legacy daemon (v1.0.0-v1.0.2) can exit independently of publication.
             const DWORD retry = daemon.acquire(0);
             if (retry == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
             if (retry == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
-            return retry == WAIT_TIMEOUT ? MaintenanceAccess::NoShutdownChannel : MaintenanceAccess::Unavailable;
+            if (retry != WAIT_TIMEOUT) return MaintenanceAccess::Unavailable;
+
+            // Legacy tray builds can restore affinity on WM_CLOSE. The window
+            // is only a way to request shutdown; the daemon mutex confirms it.
+            if (std::wcscmp(names.daemon, MUTEX_NAME) != 0 || !request_legacy_tray_shutdown()) {
+                return MaintenanceAccess::NoShutdownChannel;
+            }
+        } else if (!SetEvent(request.get())) {
+            return MaintenanceAccess::Unavailable;
         }
-        if (!SetEvent(request.get())) return MaintenanceAccess::Unavailable;
     }
     const DWORD result = daemon.acquire(remaining());
     if (result == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
@@ -1459,6 +1579,36 @@ public:
         std::unordered_set<uint32_t> alivePids;
         std::unordered_set<uint32_t> aliveTids;
 
+        // Auto-pause core isolation while any configured all-core workload (e.g. blender.exe) is running
+        if (!cfg_.monitorOnly && !userPaused_) {
+            std::wstring activeAutoPauseApp;
+            if (!cfg_.autoPauseProcs.empty()) {
+                for (const auto& [pid, p2] : cur) {
+                    if (cfg_.autoPauseProcs.count(p2.lowerName) > 0) {
+                        activeAutoPauseApp = p2.name;
+                        break;
+                    }
+                }
+            }
+            if (!activeAutoPauseApp.empty() && !autoPaused_) {
+                autoPaused_ = true;
+                autoPauseProcName_ = activeAutoPauseApp;
+                cfg_.paused.store(true);
+                dwmStall_.reset();
+                log("AUTO-PAUSE: Detected " + wide_to_utf8(activeAutoPauseApp) + " -> pausing enforcement.");
+            }
+            if (autoPaused_ && restore_owned_affinities_unlocked() && activeAutoPauseApp.empty()) {
+                if (!shutdown_pending()) {
+                    autoPaused_ = false;
+                    std::wstring exitedName = std::move(autoPauseProcName_);
+                    autoPauseProcName_.clear();
+                    cfg_.paused.store(false);
+                    observeDwmAfterMs_ = qpc_now_ms();
+                    log("AUTO-RESUME: " + wide_to_utf8(exitedName) + " exited -> resuming compositor guard.");
+                }
+            }
+        }
+
         for (const auto& [pid, p2] : cur) {
             alivePids.insert(pid);
             auto it1 = prev.find(pid);
@@ -1623,6 +1773,83 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         cfg_.paused.store(true);
         dwmStall_.reset();
+        const bool allRestored = restore_owned_affinities_unlocked();
+        observeDwmAfterMs_ = qpc_now_ms();
+        if (!allRestored) {
+            userPaused_ = true;
+            autoPaused_ = false;
+            autoPauseProcName_.clear();
+            log("Could not restore every owned affinity mask. Enforcement remains paused.");
+            return false;
+        }
+        if (!paused && shutdown_pending()) return false;
+        userPaused_ = paused;
+        autoPaused_ = false;
+        autoPauseProcName_.clear();
+        cfg_.paused.store(paused);
+        return true;
+    }
+
+    bool reload_config(bool cliNoCoreIso = false, std::optional<bool> cliAutoHeal = std::nullopt) {
+        GuardConfig fresh{};
+        if (!load_config_file(fresh)) return false;
+        if (cliNoCoreIso) fresh.isolateInteractiveCore = false;
+        if (cliAutoHeal) fresh.autoHealDwm = *cliAutoHeal;
+
+        CpuTopology freshTopo = detect_cpu_topology(fresh.preferECore);
+        apply_topology_override(freshTopo, fresh.customDwmCoreMask);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (shutdown_pending()) return false;
+        // Core selection, exclusions, and auto-pause rules can all change which
+        // processes own an enforced mask. Keep enforcement paused on failure.
+        if (!restore_owned_affinities_unlocked()) {
+            cfg_.paused.store(true);
+            userPaused_ = true;
+            autoPaused_ = false;
+            autoPauseProcName_.clear();
+            dwmStall_.reset();
+            log("Could not restore every owned affinity mask. Enforcement remains paused.");
+            return false;
+        }
+        cfg_.autoHealDwm = fresh.autoHealDwm;
+        cfg_.isolateInteractiveCore = fresh.isolateInteractiveCore;
+        cfg_.preferECore = fresh.preferECore;
+        cfg_.neutralizeRunawayPrio15 = fresh.neutralizeRunawayPrio15;
+        cfg_.enforceGpuPriorities = fresh.enforceGpuPriorities;
+        cfg_.protectShellAndHooks = fresh.protectShellAndHooks;
+        cfg_.throttleCompilers = fresh.throttleCompilers;
+        cfg_.autoIsolateCpuPct = fresh.autoIsolateCpuPct;
+        cfg_.autoIsolatePrivMb = fresh.autoIsolatePrivMb;
+        cfg_.runawayThreadCpuPct = fresh.runawayThreadCpuPct;
+        cfg_.dwmHealSeconds = fresh.dwmHealSeconds;
+        cfg_.compilerThrottleProcs = std::move(fresh.compilerThrottleProcs);
+        cfg_.lowGpuPrioProcs = std::move(fresh.lowGpuPrioProcs);
+        cfg_.hookProtectedProcs = std::move(fresh.hookProtectedProcs);
+        cfg_.excludedProcs = std::move(fresh.excludedProcs);
+        cfg_.customDwmCoreMask = fresh.customDwmCoreMask;
+        cfg_.autoPauseProcs = std::move(fresh.autoPauseProcs);
+        topo_ = freshTopo;
+        dwmStall_.reset();
+        observeDwmAfterMs_ = qpc_now_ms();
+        log("Reloaded config.ini live.");
+        return true;
+    }
+
+    bool is_auto_paused() const { std::lock_guard<std::mutex> lk(mu_); return autoPaused_; }
+    CpuTopology topology() const { std::lock_guard<std::mutex> lk(mu_); return topo_; }
+
+    std::vector<ActionLogEntry> logs_copy() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return logs_;
+    }
+    int total_neutralized() const { std::lock_guard<std::mutex> lk(mu_); return totalNeutralized_; }
+    int total_gpu_enforced() const { std::lock_guard<std::mutex> lk(mu_); return (int)gpuPrioApplied_.size(); }
+    int total_affinity_isolated() const { std::lock_guard<std::mutex> lk(mu_); return (int)affinityApplied_.size(); }
+    void add_log(const std::string& msg) { std::lock_guard<std::mutex> lk(mu_); log(msg); }
+
+private:
+    bool restore_owned_affinities_unlocked() {
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
             const auto& owned = it->second;
             HANDLE process = owned.process.get();
@@ -1637,26 +1864,9 @@ public:
                 ++it;
             }
         }
-        observeDwmAfterMs_ = qpc_now_ms();
-        if (!affinityApplied_.empty()) {
-            log("Could not restore every owned affinity mask. Enforcement remains paused.");
-            return false;
-        }
-        if (!paused && shutdown_pending()) return false;
-        cfg_.paused.store(paused);
-        return true;
+        return affinityApplied_.empty();
     }
 
-    std::vector<ActionLogEntry> logs_copy() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return logs_;
-    }
-    int total_neutralized() const { std::lock_guard<std::mutex> lk(mu_); return totalNeutralized_; }
-    int total_gpu_enforced() const { std::lock_guard<std::mutex> lk(mu_); return (int)gpuPrioApplied_.size(); }
-    int total_affinity_isolated() const { std::lock_guard<std::mutex> lk(mu_); return (int)affinityApplied_.size(); }
-    void add_log(const std::string& msg) { std::lock_guard<std::mutex> lk(mu_); log(msg); }
-
-private:
     bool shutdown_pending() const {
         return g_stop.load() ||
             (shutdownRequest_ && WaitForSingleObject(shutdownRequest_, 0) != WAIT_TIMEOUT);
@@ -1869,6 +2079,9 @@ private:
     int totalNeutralized_ = 0;
     DwmStall dwmStall_;
     double observeDwmAfterMs_ = 0.0;
+    bool userPaused_ = false;
+    bool autoPaused_ = false;
+    std::wstring autoPauseProcName_;
 };
 
 class CompositorMonitor {
@@ -2096,11 +2309,16 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Manual Read-Only Version Check (zero background network traffic, never
-// downloads or executes remote binaries)
+// Manual Update Check & User-Confirmed SHA256-Verified Install
+// (Zero background network traffic; only runs when user clicks Check for Updates)
 // ---------------------------------------------------------------------------
 
-static bool http_get_text(const std::wstring& url, std::string& outStr) {
+struct HttpCloser {
+    void operator()(HINTERNET handle) const { WinHttpCloseHandle(handle); }
+};
+
+template <class Sink>
+static bool http_get(const std::wstring& url, size_t maxBytes, Sink consume) {
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
@@ -2109,66 +2327,121 @@ static bool http_get_text(const std::wstring& url, std::string& outStr) {
     uc.dwHostNameLength = 256;
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = 2048;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.0",
-                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) return false;
+    const std::unique_ptr<void, HttpCloser> session(WinHttpOpen(L"WinCompositorGuard/1.1",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return false;
+    const std::unique_ptr<void, HttpCloser> connection(WinHttpConnect(session.get(), host, uc.nPort, 0));
+    if (!connection) return false;
+    const std::unique_ptr<void, HttpCloser> request(WinHttpOpenRequest(connection.get(), L"GET", path,
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    if (!request) return false;
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) ||
+        !WinHttpSetTimeouts(request.get(), 15000, 15000, 15000, 15000) ||
+        !WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) return false;
 
-    bool ok = false;
-    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
-    if (hConn) {
-        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-        if (hReq) {
-            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-            DWORD timeout = 10000;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
-            WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) ||
+        status != 200) return false;
 
-            if (WinHttpSendRequest(hReq, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hReq, nullptr)) {
-                DWORD status = 0, statusSz = sizeof(status);
-                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
-                if (status == 200) {
-                    std::vector<char> chunk(8192);
-                    while (true) {
-                        DWORD avail = 0;
-                        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-                        DWORD toRead = std::min<DWORD>(avail, (DWORD)chunk.size());
-                        DWORD read = 0;
-                        if (!WinHttpReadData(hReq, chunk.data(), toRead, &read) || read == 0) break;
-                        outStr.append(chunk.data(), read);
-                        if (outStr.size() > 512 * 1024) break;
-                    }
-                    ok = !outStr.empty();
-                }
-            }
-            WinHttpCloseHandle(hReq);
-        }
-        WinHttpCloseHandle(hConn);
+    char chunk[32 * 1024];
+    size_t total = 0;
+    for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(request.get(), chunk, sizeof(chunk), &read)) return false;
+        if (read == 0) return total != 0;
+        total += read;
+        if (total > maxBytes || !consume(chunk, read)) return false;
     }
-    WinHttpCloseHandle(hSess);
-    return ok;
 }
 
-static bool parse_semver(const std::string& s, int& maj, int& min, int& pat) {
-    size_t i = (!s.empty() && (s[0] == 'v' || s[0] == 'V')) ? 1 : 0;
-    maj = min = pat = 0;
-    return std::sscanf(s.c_str() + i, "%d.%d.%d", &maj, &min, &pat) >= 2;
+static bool http_get_text(const std::wstring& url, std::string& text) {
+    return http_get(url, 512 * 1024, [&](const char* chunk, DWORD read) {
+        text.append(chunk, read);
+        return true;
+    });
 }
 
-static bool is_newer_version(const std::string& remoteTag, const std::string& localVer) {
-    int r1, r2, r3, l1, l2, l3;
-    if (!parse_semver(remoteTag, r1, r2, r3) || !parse_semver(localVer, l1, l2, l3)) return false;
-    if (r1 != l1) return r1 > l1;
-    if (r2 != l2) return r2 > l2;
-    return r3 > l3;
+static std::string compute_file_sha256_hex(HANDLE file) {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    std::string hexOut;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        DWORD objLen = 0, cbData = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &cbData, 0) == 0 && objLen > 0) {
+            std::vector<UCHAR> hashObj(objLen);
+            if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0) == 0) {
+                std::vector<UCHAR> buf(32768);
+                DWORD read = 0;
+                bool ok = true;
+                for (;;) {
+                    if (!ReadFile(file, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr)) {
+                        ok = false;
+                        break;
+                    }
+                    if (read == 0) break;
+                    if (BCryptHashData(hHash, buf.data(), read, 0) != 0) { ok = false; break; }
+                }
+                UCHAR digest[32]{};
+                if (ok && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    hexOut.reserve(64);
+                    for (UCHAR b : digest) {
+                        hexOut.push_back(kHex[b >> 4]);
+                        hexOut.push_back(kHex[b & 0xF]);
+                    }
+                }
+                BCryptDestroyHash(hHash);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return hexOut;
+}
+
+static std::string extract_sha256_for_filename(const std::string& sumsText, const std::string& filename) {
+    std::istringstream lines(sumsText);
+    std::string line, digest;
+    while (std::getline(lines, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        const auto last = line.find_last_not_of(" \t\r");
+        if (first == std::string::npos) continue;
+        const auto separator = line.find_first_of(" \t", first);
+        if (separator == std::string::npos || separator - first != 64) continue;
+        auto name = line.find_first_not_of(" \t", separator);
+        if (name == std::string::npos || name > last) continue;
+        if (line[name] == '*') ++name;
+        if (name > last || line.compare(name, last - name + 1, filename) != 0) continue;
+
+        auto candidate = line.substr(first, 64);
+        for (char& ch : candidate) {
+            if (ch >= 'A' && ch <= 'F') ch = static_cast<char>(ch - 'A' + 'a');
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return {};
+        }
+        if (!digest.empty()) return {};
+        digest = std::move(candidate);
+    }
+    return digest;
+}
+
+static std::optional<std::array<int, 3>> parse_release_version(std::string_view tag) {
+    if (!tag.empty() && (tag.front() == 'v' || tag.front() == 'V')) tag.remove_prefix(1);
+    std::array<int, 3> version{};
+    for (size_t i = 0; i < version.size(); ++i) {
+        const auto dot = tag.find('.');
+        if (tag.empty() || (tag.front() < '0' || tag.front() > '9') ||
+            (dot == std::string_view::npos) != (i == version.size() - 1)) return std::nullopt;
+        const auto component = tag.substr(0, dot);
+        const auto last = component.data() + component.size();
+        const auto [end, error] = std::from_chars(component.data(), last, version[i]);
+        if (error != std::errc{} || end != last) return std::nullopt;
+        if (dot != std::string_view::npos) tag.remove_prefix(dot + 1);
+    }
+    return version;
 }
 
 static std::string extract_json_string(const std::string& json, const std::string& key, size_t startPos = 0) {
@@ -2188,15 +2461,208 @@ static std::string extract_json_string(const std::string& json, const std::strin
     return (end < json.size()) ? json.substr(p + 1, end - (p + 1)) : std::string{};
 }
 
+static std::string extract_asset_download_url(const std::string& apiJson, const std::string& assetName) {
+    size_t assetsPos = apiJson.find("\"assets\"");
+    if (assetsPos == std::string::npos) return {};
+    std::string nameNeedle = "\"name\"";
+    size_t pos = assetsPos;
+    while (true) {
+        size_t p = apiJson.find(nameNeedle, pos);
+        if (p == std::string::npos) return {};
+        std::string found = extract_json_string(apiJson, "name", p);
+        if (found == assetName) {
+            return extract_json_string(apiJson, "browser_download_url", p);
+        }
+        pos = p + nameNeedle.size();
+    }
+}
+
+static bool is_release_asset(const std::string& url, const std::string& tag, const char* filename) {
+    return url == "https://github.com/" + wide_to_utf8(GITHUB_REPO_W) + "/releases/download/" + tag + "/" + filename;
+}
+
 enum class CheckResult { UpToDate, UpdateAvailable, Failed };
 
-static CheckResult check_latest_release_tag(std::string& outTag) {
+struct ReleaseInfo {
+    std::string tag;
+    std::string exeUrl;
+    std::string sumsUrl;
+
+    bool can_install() const {
+        constexpr std::array legacyVersion{1, 1, 0};
+        const auto version = parse_release_version(tag);
+        return version && *version > legacyVersion &&
+               is_release_asset(exeUrl, tag, "WinCompositorGuard.exe") &&
+               is_release_asset(sumsUrl, tag, "SHA256SUMS.txt");
+    }
+};
+
+static CheckResult check_latest_release(ReleaseInfo& out) {
+    out = {};
     std::string apiJson;
     std::wstring apiUrl = std::wstring(L"https://api.github.com/repos/") + GITHUB_REPO_W + L"/releases/latest";
     if (!http_get_text(apiUrl, apiJson)) return CheckResult::Failed;
-    outTag = extract_json_string(apiJson, "tag_name");
-    if (outTag.empty()) return CheckResult::Failed;
-    return is_newer_version(outTag, APP_VERSION_A) ? CheckResult::UpdateAvailable : CheckResult::UpToDate;
+    out.tag = extract_json_string(apiJson, "tag_name");
+    const auto version = parse_release_version(out.tag);
+    const auto installed = parse_release_version(APP_VERSION_A);
+    if (!version || !installed) return CheckResult::Failed;
+    out.exeUrl = extract_asset_download_url(apiJson, "WinCompositorGuard.exe");
+    out.sumsUrl = extract_asset_download_url(apiJson, "SHA256SUMS.txt");
+    return *version > *installed ? CheckResult::UpdateAvailable : CheckResult::UpToDate;
+}
+
+struct ChildExit {
+    std::optional<DWORD> code;
+    DWORD error = ERROR_SUCCESS;
+};
+
+static ChildExit launch_and_wait(const std::wstring& image, const wchar_t* args, const wchar_t* verb);
+
+static std::filesystem::path update_temp_directory() {
+    wchar_t temp[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, temp);
+    if (!length || length >= MAX_PATH) return {};
+    const std::filesystem::path path(temp);
+    return path.has_filename() ? path : path.parent_path();
+}
+
+static bool start_update_checker() {
+    const protected_install::Source self(get_self_exe_path());
+    if (!self.file) return false;
+    const auto expected = compute_file_sha256_hex(self.file.get());
+    if (expected.empty()) return false;
+    std::vector<protected_install::File> parents;
+    UniqueHandle token(nullptr, CloseHandle);
+    UniqueHandle helper(nullptr, CloseHandle);
+    std::wstring path;
+    {
+        const ProfileAccess profile(&token);
+        if (!profile) return false;
+        const auto directory = update_temp_directory();
+        if (!protected_install::pin_directory_chain(directory, parents, false)) return false;
+        // A separate image lets the original daemon exit and the installer
+        // replace it while the normal-user checker waits for setup to finish.
+        path = (directory / L"WinCompositorGuard-update-helper.exe").native();
+        if (!DeleteFileW(path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        const auto raw = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) return false;
+        {
+            const UniqueHandle copy(raw, CloseHandle);
+            if (!protected_install::copy_bytes(self.file.get(), copy.get())) return false;
+        }
+        helper = protected_install::open_file(path, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN);
+        if (!helper || !protected_install::ordinary_object(helper.get(), false) ||
+            compute_file_sha256_hex(helper.get()) != expected) return false;
+    }
+    // The helper and every profile-dependent action it takes use the limited token.
+    return start_as_normal_user(token.get(), path, L"--check-for-updates");
+}
+
+struct UpdateDownload {
+    std::vector<protected_install::File> parents;
+    std::wstring path;
+
+    ~UpdateDownload() {
+        if (!path.empty()) DeleteFileW(path.c_str());
+    }
+
+    bool fetch(const std::wstring& url) {
+        const auto directory = update_temp_directory();
+        if (!protected_install::pin_directory_chain(directory, parents, false)) return false;
+        GUID id{};
+        wchar_t name[40]{};
+        if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40)) return false;
+        auto candidate = (directory / (std::wstring(L"WinCompositorGuard-update-") + name + L".exe")).native();
+        const auto raw = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) return false;
+        const UniqueHandle file(raw, CloseHandle);
+        path = std::move(candidate);
+        return http_get(url, 25 * 1024 * 1024, [&](const char* chunk, DWORD read) {
+            DWORD written = 0;
+            return WriteFile(file.get(), chunk, read, &written, nullptr) && written == read;
+        });
+    }
+};
+
+static void run_manual_update_flow() {
+    // This process survives the daemon handoff and owns the download until setup exits.
+    NamedMutex updater(L"Local\\WinCompositorGuard_ManualUpdate");
+    const auto lock = updater.acquire(0);
+    if (lock != WAIT_OBJECT_0 && lock != WAIT_ABANDONED) {
+        MessageBoxW(nullptr, L"An update check is already in progress.", APP_NAME, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    ReleaseInfo rel{};
+    switch (check_latest_release(rel)) {
+        case CheckResult::UpToDate: {
+            const auto message = L"Already on the latest version (v" + std::wstring(APP_VERSION_W) + L").";
+            MessageBoxW(nullptr, message.c_str(), APP_NAME, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        case CheckResult::Failed:
+            MessageBoxW(nullptr, L"Could not check the latest release on GitHub.", APP_NAME, MB_OK | MB_ICONWARNING);
+            return;
+        case CheckResult::UpdateAvailable:
+            break;
+    }
+
+    const auto open_releases = [] {
+        const auto url = L"https://github.com/" + std::wstring(GITHUB_REPO_W) + L"/releases/latest";
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    };
+    const auto message = L"A newer release (" + utf8_to_wide(rel.tag) +
+        L") is available (installed: v" + APP_VERSION_W + L").\n\n";
+    if (!rel.can_install()) {
+        if (MessageBoxW(nullptr, (message + L"Open the GitHub Releases page in your browser?").c_str(),
+                        APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) open_releases();
+        return;
+    }
+
+    const int choice = MessageBoxW(nullptr, (message +
+        L"Yes: Download, verify SHA256, and request administrator approval to install\n"
+        L"No: Open the GitHub Releases page in your browser\n"
+        L"Cancel: Close").c_str(), APP_NAME, MB_YESNOCANCEL | MB_ICONINFORMATION);
+    if (choice == IDNO) open_releases();
+    if (choice != IDYES) return;
+
+    std::string sums;
+    if (!http_get_text(utf8_to_wide(rel.sumsUrl), sums)) {
+        MessageBoxW(nullptr, L"Could not download SHA256SUMS.txt. Update aborted.", APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+    const auto expected = extract_sha256_for_filename(sums, "WinCompositorGuard.exe");
+    if (expected.empty()) {
+        MessageBoxW(nullptr, L"SHA256SUMS.txt must contain one valid digest for WinCompositorGuard.exe.",
+                    APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    UpdateDownload download;
+    if (!download.fetch(utf8_to_wide(rel.exeUrl))) {
+        MessageBoxW(nullptr, L"Could not stage the new release. Update aborted.", APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+    const protected_install::Source source(download.path);
+    if (!source.file || compute_file_sha256_hex(source.file.get()) != expected) {
+        MessageBoxW(nullptr, L"SHA256 verification failed. Update aborted.", APP_NAME, MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // The verified image and its ancestors stay pinned across the UAC prompt
+    // and until the elevated one-shot installer exits.
+    const auto result = launch_and_wait(download.path, L"--install", L"runas");
+    if (!result.code) {
+        if (result.error != ERROR_CANCELLED) {
+            MessageBoxW(nullptr, L"Could not run the verified installer.", APP_NAME, MB_OK | MB_ICONERROR);
+        }
+    } else if (*result.code != 0) {
+        const auto error = L"Setup exited with code " + std::to_wstring(*result.code) +
+            L". See Updates in the README for recovery steps.";
+        MessageBoxW(nullptr, error.c_str(), APP_NAME, MB_OK | MB_ICONERROR);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2339,6 +2805,8 @@ static void print_dashboard(
     std::string topoTag;
     if (topo.multiGroup) {
         topoTag = " [MULTI-GROUP: core-iso off]";
+    } else if (topo.customOverride) {
+        topoTag = " [CUSTOM MASK]";
     } else if (topo.isHybrid) {
         topoTag = topo.usingECore ? " [HYBRID: E-core]" : " [HYBRID: P-core]";
     } else if (topo.isAsymmetricX3d) {
@@ -2429,6 +2897,9 @@ struct TrayContext {
     HICON iconGray = nullptr;
     HWND hwnd = nullptr;
     HANDLE shutdownRequest = nullptr;
+    bool autoStartCached = false;
+    bool cliNoCoreIso = false;
+    std::optional<bool> cliAutoHeal;
 };
 
 static TrayContext* g_tray = nullptr;
@@ -2455,8 +2926,13 @@ static void update_tray_icon_and_tip() {
     const wchar_t* state = L"OK";
     if (g_tray->cfg->paused.load()) {
         icon = g_tray->iconGray;
-        state = g_tray->engine->total_affinity_isolated() > 0
-            ? L"PAUSED, AFFINITY RESTORE PENDING" : L"PAUSED";
+        if (g_tray->engine->total_affinity_isolated() > 0) {
+            state = L"PAUSED, AFFINITY RESTORE PENDING";
+        } else if (g_tray->engine->is_auto_paused()) {
+            state = L"AUTO-PAUSED";
+        } else {
+            state = L"PAUSED";
+        }
     } else if (comp.valid && refHz > 30.0) {
         double ratio = comp.dwmHz / refHz;
         if (ratio < 0.45) { icon = g_tray->iconRed; state = L"STALLED"; }
@@ -2519,13 +2995,14 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             AppendMenuW(menu, MF_STRING | MF_DISABLED, ID_MENU_STATUS, hdr);
             AppendMenuW(menu, MF_STRING, ID_MENU_DASHBOARD, L"Live Monitor");
             AppendMenuW(menu, MF_STRING, ID_MENU_OPEN_CONFIG, L"Open Config");
+            AppendMenuW(menu, MF_STRING, ID_MENU_RELOAD_CONFIG, L"Reload Config");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
             AppendMenuW(menu, MF_STRING, ID_MENU_HEAL_DWM_NOW, L"Restart DWM");
             AppendMenuW(menu, MF_STRING, ID_MENU_CHECK_UPDATE, L"Check for Updates");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-            bool autoStart = is_autostart_installed();
+            bool autoStart = g_tray->autoStartCached;
             bool isPaused = g_tray->cfg->paused.load();
             AppendMenuW(menu, MF_STRING | (autoStart ? MF_CHECKED : 0), ID_MENU_AUTOSTART, L"Start with Windows");
             AppendMenuW(menu, MF_STRING | (isPaused ? MF_CHECKED : 0), ID_MENU_PAUSE, L"Pause");
@@ -2548,6 +3025,15 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     break;
                 }
+                case ID_MENU_RELOAD_CONFIG: {
+                    if (!g_tray->engine->reload_config(g_tray->cliNoCoreIso, g_tray->cliAutoHeal)) {
+                        MessageBoxW(hwnd, L"Could not reload config.ini. Check the file and try again.",
+                                    APP_NAME, MB_OK | MB_ICONWARNING);
+                    }
+                    g_tray->topo = g_tray->engine->topology();
+                    update_tray_icon_and_tip();
+                    break;
+                }
                 case ID_MENU_AUTOSTART: {
                     if (const auto* failure = set_tray_autostart(!autoStart)) {
                         NOTIFYICONDATAW notice = g_tray->nid;
@@ -2556,6 +3042,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         wcscpy_s(notice.szInfoTitle, APP_NAME);
                         wcscpy_s(notice.szInfo, failure);
                         Shell_NotifyIconW(NIM_MODIFY, &notice);
+                        g_tray->autoStartCached = is_autostart_installed();
+                    } else {
+                        g_tray->autoStartCached = !autoStart;
                     }
                     break;
                 }
@@ -2564,21 +3053,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_CHECK_UPDATE: {
-                    std::string tag;
-                    auto res = check_latest_release_tag(tag);
-                    if (res == CheckResult::UpdateAvailable) {
-                        std::wstring msgText = L"A newer version (" + utf8_to_wide(tag) +
-                            L") is available (installed: v" + std::wstring(APP_VERSION_W) +
-                            L").\n\nOpen the GitHub Releases page in your browser?";
-                        if (MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
-                            std::wstring url = L"https://github.com/" + std::wstring(GITHUB_REPO_W) + L"/releases/latest";
-                            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                        }
-                    } else if (res == CheckResult::UpToDate) {
-                        std::wstring msgText = L"Already on the latest version (v" + std::wstring(APP_VERSION_W) + L").";
-                        MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_OK | MB_ICONINFORMATION);
-                    } else {
-                        MessageBoxW(nullptr, L"Could not reach GitHub API right now.", APP_NAME, MB_OK | MB_ICONWARNING);
+                    if (!start_update_checker()) {
+                        MessageBoxW(hwnd, L"Could not open the update checker as a normal user.",
+                                    APP_NAME, MB_OK | MB_ICONWARNING);
                     }
                     break;
                 }
@@ -2642,18 +3119,17 @@ constexpr DWORD TASK_REGISTRATION_FAILED = 6;
 constexpr DWORD INSTALLED_START_FAILED = 7;
 constexpr DWORD TASK_REGISTRATION_CLEANUP_FAILED = 10;
 
-struct ChildExit {
-    std::optional<DWORD> code;
-    DWORD error = ERROR_SUCCESS;
-};
-
 static ChildExit launch_and_wait(const std::wstring& image, const wchar_t* args, const wchar_t* verb) {
+    wchar_t system[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH) return {std::nullopt, ERROR_PATH_NOT_FOUND};
     SHELLEXECUTEINFOW launch{};
     launch.cbSize = sizeof(launch);
     launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     launch.lpVerb = verb;
     launch.lpFile = image.c_str();
     launch.lpParameters = args;
+    launch.lpDirectory = system;
     launch.nShow = SW_HIDE;
     if (!ShellExecuteExW(&launch)) return {std::nullopt, GetLastError()};
 
@@ -2695,7 +3171,8 @@ static int report_one_shot(OneShot command, DWORD status) {
                          "Check the source and install folder permissions, then retry.\n";
             break;
         case static_cast<DWORD>(MaintenanceAccess::TaskDisableFailed):
-            std::cerr << "Could not disable the existing WinCompositorGuard logon tasks. Check Task Scheduler and retry.\n";
+            std::cerr << "Could not disable the existing logon tasks or retire the legacy registration. "
+                         "Check Task Scheduler and retry.\n";
             break;
         case TASK_REGISTRATION_FAILED:
             std::cerr << "Could not register the WinCompositorGuard logon task. "
@@ -2730,7 +3207,7 @@ static DWORD run_setup(OneShot command, const protected_install::Source* source)
     NamedMutex daemon(names.daemon);
     const protected_install::Scheduler scheduler;
     const auto access = acquire_daemon_for_maintenance(maintenance, daemon, names, MAINTENANCE_WAIT_MS,
-        [&] { return protected_install::disable_tasks(scheduler); });
+        [&] { return protected_install::prepare_setup_tasks(scheduler); });
     if (access != MaintenanceAccess::Ready) return static_cast<DWORD>(access);
     if (command == OneShot::Uninstall) return protected_install::remove_tasks(scheduler) ? 0 : 1;
 
@@ -2752,6 +3229,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+
+    if (argc == 2 && std::wcscmp(argv[1], L"--check-for-updates") == 0) {
+        LocalFree(argv);
+        const auto elevated = process_elevation();
+        if (!elevated || *elevated) return 1;
+        run_manual_update_flow();
+        return 0;
+    }
 
     GuardConfig cfg{};
 
@@ -2857,6 +3342,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     enable_privilege(L"SeIncreaseBasePriorityPrivilege");
 
     CpuTopology topo = detect_cpu_topology(cfg.preferECore);
+    apply_topology_override(topo, cfg.customDwmCoreMask);
     StabilityEngine engine(cfg, topo, elevated, daemon ? daemon->request() : nullptr);
 
     if (command == OneShot::Heal) {
@@ -2897,7 +3383,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
     CompositorMonitor compMon;
-    compMon.start(/*lowOverhead=*/true, cfg.autoHealDwm ? &engine : nullptr);
+    compMon.start(/*lowOverhead=*/true, &engine);
 
     // Background enforcement worker thread
     std::thread guardThread([&]() {
@@ -2936,6 +3422,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         ctx.engine = &engine;
         ctx.hwnd = hwnd;
         ctx.shutdownRequest = daemon->request();
+        ctx.autoStartCached = is_autostart_installed();
+        ctx.cliNoCoreIso = disableCoreIsolation;
+        ctx.cliAutoHeal = autoHealOverride;
         ctx.iconGreen  = create_status_icon(RGB(46, 204, 113));
         ctx.iconYellow = create_status_icon(RGB(241, 196, 15));
         ctx.iconRed    = create_status_icon(RGB(231, 76, 60));

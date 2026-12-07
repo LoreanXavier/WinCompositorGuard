@@ -232,6 +232,17 @@ void upgrade_and_retry() {
     tasks.disableLegacy = true;
     check(install::disable_tasks(tasks) && !tasks.legacyEnabled, "legacy task remains enabled during shutdown");
 
+    FakeTasks migration{.currentPresent = true, .currentEnabled = true, .disableLegacy = false};
+    check(!install::prepare_setup_tasks(migration) && migration.legacyPresent && !migration.currentEnabled,
+          "setup must disable both task names and preserve the legacy registration if it cannot disable it");
+    migration.disableLegacy = true;
+    migration.removeLegacy = false;
+    check(!install::prepare_setup_tasks(migration) && !migration.legacyEnabled && migration.legacyPresent,
+          "setup must stop when the legacy registration cannot be retired");
+    migration.removeLegacy = true;
+    check(install::prepare_setup_tasks(migration) && !migration.legacyPresent && migration.currentPresent,
+          "queued v1.1.0 startup could still find the legacy registration during handoff");
+
     int copies = 0;
     int publications = 0;
     bool canCopy = false;

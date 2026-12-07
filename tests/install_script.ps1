@@ -2,10 +2,11 @@ $ErrorActionPreference = 'Stop'
 $installer = Join-Path $PSScriptRoot '..\install.ps1'
 $mock = @{}
 $mock.assetName = 'WinCompositorGuard.exe'
-$mock.releaseTag = 'v1.0.3'
+$mock.releaseTag = 'v1.1.1'
 $mock.checksum = ''
 $mock.launches = 0
 $mock.exitCode = 0
+$mock.badAssetUrl = $false
 $mock.bytes = [Text.Encoding]::ASCII.GetBytes('isolated download fixture')
 
 function Invoke-RestMethod {
@@ -13,20 +14,23 @@ function Invoke-RestMethod {
     if ($Uri -ne 'https://api.github.com/repos/LoreanXavier/WinCompositorGuard/releases/latest') {
         throw "Unexpected metadata URI $Uri"
     }
+    $base = "https://github.com/LoreanXavier/WinCompositorGuard/releases/download/$($mock.releaseTag)"
+    $imageUrl = if ($mock.badAssetUrl) { "$base/other.exe" } else { "$base/WinCompositorGuard.exe" }
     @{
         tag_name = $mock.releaseTag
         assets = @(
-            @{ name = $mock.assetName; browser_download_url = 'fixture://image' }
-            @{ name = 'SHA256SUMS.txt'; browser_download_url = 'fixture://checksum' }
+            @{ name = $mock.assetName; browser_download_url = $imageUrl }
+            @{ name = 'SHA256SUMS.txt'; browser_download_url = "$base/SHA256SUMS.txt" }
         )
     }
 }
 
 function Invoke-WebRequest {
     param($Uri, [switch]$UseBasicParsing)
+    $base = "https://github.com/LoreanXavier/WinCompositorGuard/releases/download/$($mock.releaseTag)"
     switch ($Uri) {
-        'fixture://checksum' { @{ Content = [Text.Encoding]::UTF8.GetBytes($mock.checksum) } }
-        'fixture://image' { @{ RawContentStream = [IO.MemoryStream]::new($mock.bytes, $false) } }
+        "$base/SHA256SUMS.txt" { @{ Content = [Text.Encoding]::UTF8.GetBytes($mock.checksum) } }
+        "$base/WinCompositorGuard.exe" { @{ RawContentStream = [IO.MemoryStream]::new($mock.bytes, $false) } }
         default { throw "Unexpected asset URI $Uri" }
     }
 }
@@ -65,12 +69,17 @@ $originalTemp = $env:TEMP
 $originalTmp = $env:TMP
 try {
     $env:TMP = $env:TEMP = $mock.fixture
-    $mock.releaseTag = 'v1.0.2'
-    Test-Rejection '*predates the protected installer*'
-    $mock.releaseTag = 'v1.0.3'
+    foreach ($tag in 'v1.0.2', 'v1.1.0', 'v1.1.1-rc.1') {
+        $mock.releaseTag = $tag
+        Test-Rejection '*ineligible for protected setup*'
+    }
+    $mock.releaseTag = 'v1.1.1'
     $mock.assetName = 'other.exe'
     Test-Rejection '*must contain WinCompositorGuard.exe and SHA256SUMS.txt*'
     $mock.assetName = 'WinCompositorGuard.exe'
+    $mock.badAssetUrl = $true
+    Test-Rejection '*must point to the named assets*'
+    $mock.badAssetUrl = $false
     Test-Rejection '*must contain exactly one SHA256*'
     $mock.checksum = ('0' * 64) + '  WinCompositorGuard.exe'
     Test-Rejection '*SHA256 mismatch*'

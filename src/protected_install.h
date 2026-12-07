@@ -446,6 +446,14 @@ bool disable_tasks(Tasks& tasks) {
 }
 
 template <class Tasks>
+bool prepare_setup_tasks(Tasks& tasks) {
+    // A queued v1.1.0 launch takes the same maintenance mutex and checks
+    // only whether the legacy registration exists. Retire that registration
+    // before waiting for shutdown, including when setup later has to retry.
+    return disable_tasks(tasks) && tasks.remove(legacyTask);
+}
+
+template <class Tasks>
 bool remove_tasks(Tasks& tasks) {
     const bool legacy = tasks.remove(legacyTask);
     const bool current = tasks.remove(taskName);

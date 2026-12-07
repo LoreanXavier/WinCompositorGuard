@@ -100,12 +100,74 @@ void test_profile_access() {
         char bytes[2048]{};
         DWORD read = 0;
         check(ReadFile(config.get(), bytes, sizeof(bytes), &read, nullptr) &&
-              std::string_view(bytes, read).ends_with("extra_hook_protected =\n"),
+              std::string_view(bytes, read).ends_with("hook_protected_processes =\n"),
               "could not read full fixture config as normal user");
+        GuardConfig defaults;
+        std::istringstream input{std::string(bytes, read)};
+        parse_config(input, defaults);
+        check(defaults.compilerThrottleProcs.contains(L"cl.exe") && defaults.lowGpuPrioProcs.contains(L"ffmpeg.exe") &&
+              defaults.hookProtectedProcs.contains(L"explorer.exe") && defaults.autoPauseProcs.empty(),
+              "generated defaults lost an editable list or core shell protection");
+
+        const auto download = (fixture.directory / L"download.bin").native();
+        {
+            const auto file = CreateFileW(download.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(file != INVALID_HANDLE_VALUE, "could not create isolated checksum fixture");
+            const UniqueHandle writer(file, CloseHandle);
+            DWORD written = 0;
+            check(WriteFile(writer.get(), "abc", 3, &written, nullptr) && written == 3,
+                  "could not write isolated checksum fixture");
+        }
+        const protected_install::Source image(download);
+        check(image.file && compute_file_sha256_hex(image.file.get()) ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "could not verify SHA256 through the pinned download handle");
         throw Unwind{};
     } catch (const Unwind&) {
         check(!thread_token(), "profile access did not revert on unwind");
     }
+}
+
+void test_config_compatibility() {
+    GuardConfig config;
+    std::istringstream input(
+        "auto_pause_processes = Blender.exe, Cinebench.exe\n"
+        "compiler_processes =\n"
+        "low_gpu_processes = Compute.exe\n"
+        "extra_low_gpu_processes = LegacyCompute.exe\n"
+        "hook_protected_processes = InputHook.exe\n"
+        "extra_hook_protected = LegacyHook.exe\n"
+        "dwm_core_mask = 0xC0\n");
+    parse_config(input, config);
+    check(config.autoPauseProcs.contains(L"blender.exe") && config.autoPauseProcs.contains(L"cinebench.exe") &&
+          config.compilerThrottleProcs.empty() && config.customDwmCoreMask == 0xC0,
+          "editable options were not applied");
+    check(config.lowGpuPrioProcs.size() == 2 && config.lowGpuPrioProcs.contains(L"compute.exe") &&
+          config.lowGpuPrioProcs.contains(L"legacycompute.exe"), "legacy low GPU entry lost during upgrade");
+    check(config.hookProtectedProcs.contains(L"inputhook.exe") && config.hookProtectedProcs.contains(L"legacyhook.exe") &&
+          config.hookProtectedProcs.contains(L"explorer.exe"), "hook settings lost legacy or protected entries");
+}
+
+void test_update_metadata() {
+    const std::string repo = "https://github.com/LoreanXavier/WinCompositorGuard/releases/download/";
+    const auto release = [&](const std::string& tag) {
+        const auto base = repo + tag + "/";
+        return ReleaseInfo{tag, base + "WinCompositorGuard.exe", base + "SHA256SUMS.txt"};
+    };
+    check(!release("v1.0.2").can_install() && !release("v1.1.0").can_install() &&
+          !release("v1.1.1-rc.1").can_install() && release("v1.1.1").can_install(),
+          "direct update accepted a legacy or malformed release, or rejected a newer stable release");
+    auto info = release("v1.1.1");
+    info.sumsUrl = release("v1.2.0").sumsUrl;
+    check(!info.can_install(), "direct update accepted a checksum from another release");
+    const std::string digest(64, 'A');
+    const auto entry = digest + " *WinCompositorGuard.exe\r\n";
+    check(extract_sha256_for_filename(entry, "WinCompositorGuard.exe") == std::string(64, 'a'),
+          "could not parse the exact checksum entry");
+    check(extract_sha256_for_filename(entry + entry, "WinCompositorGuard.exe").empty() &&
+          extract_sha256_for_filename(digest + " WinCompositorGuard.exe.other\n", "WinCompositorGuard.exe").empty(),
+          "direct update accepted duplicate or inexact checksum entries");
 }
 
 } // namespace
@@ -113,6 +175,8 @@ void test_profile_access() {
 int main() {
     try {
         test_profile_access();
+        test_config_compatibility();
+        test_update_metadata();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

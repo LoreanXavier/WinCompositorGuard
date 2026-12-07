@@ -72,9 +72,9 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
    - **Intel / AMD hybrid CPUs (12th Gen+ / Core Ultra / Ryzen AI):** selects the last P-core by default so 240 Hz+ composition stays off shared E-core clusters; set `prefer_e_core = 1` in `config.ini` to reserve a compute E-core instead (skipping low-power SoC LP-E cores on 3-tier Core Ultra chips).
    - Automatically disables core isolation on `< 4` physical cores or `> 64`-thread multi-group workstations (Threadripper/EPYC) so multi-group apps are never confined to Group 0.
 2. **Dynamic workload classification.** Rather than relying on a hardcoded game list, a 1 Hz `NtQuerySystemInformation(5)` delta pass detects any non-OS process using `>= 12%` of a core or `>= 512 MB` private memory and confines it to `Cores 0..N-2` via `SetProcessAffinityMask`. Heavy games, browsers, capture tools, and AI runtimes stay off the compositor core automatically.
-3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/GPU apps (Python/CUDA, Ollama, FFmpeg, virtual cameras, sensor tools) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
+3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/transcode apps configured in `low_gpu_processes` (default: Python, Ollama, llama-server, FFmpeg, HandBrakeCLI) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
 4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority >= 15` for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core.
-5. **Shell and input-hook anti-demotion + compiler governor.** Prevents `sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ctfmon.exe`, and known global hotkey apps from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`rustc`, `clippy-driver`, `cargo`, `cl`, `lld`, `clang`, `msbuild`, `ninja`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
+5. **Shell and input-hook anti-demotion + compiler governor.** Prevents core Windows shell/input processes (`sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ShellExperienceHost.exe`, `ctfmon.exe`) plus any user apps listed in `hook_protected_processes` from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`compiler_processes` in `config.ini`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
 6. **Multi-monitor DWM collapse auto-heal.** A low-overhead background probe scans all active displays via `EnumDisplayDevicesW`, enumerates all DXGI adapters/outputs for VBlank and MPO telemetry (targeting the highest-refresh-rate display and auto-recovering after display hotplug/TDR), and reads the live DWM composition clock via `DwmGetCompositionTimingInfo`. On mixed refresh-rate setups (e.g. 60 Hz primary + 240 Hz secondary), stall detection compares `DwmFlush()` against the true DWM clock target so there are zero false alarms. If consecutive probes show the same DWM thread in the guard's Windows session at or above `88%` while composition stays below `35%` of its target clock for 12 seconds by default, the daemon verifies the process and thread identities and restarts the local compositor (Windows respawns a fresh compositor in ~300 ms without closing open apps) and reapplies `REALTIME` GPU priority and core affinity immediately.
 
 ## Install
@@ -89,19 +89,31 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 ### Option 2: Manual download
 
-1. Download `WinCompositorGuard.exe` from [Releases](https://github.com/LoreanXavier/WinCompositorGuard/releases/latest).
+1. Download and verify `WinCompositorGuard.exe` from a protected release newer than v1.1.0 on [GitHub](https://github.com/LoreanXavier/WinCompositorGuard/releases/latest).
 2. Double-click it (accept the UAC prompt once). A 2x2 core-grid icon appears in the system tray (check the `^` overflow tray on Windows 11); the bottom-right core shows live compositor state (green = healthy, amber = degraded, red = stalled, gray = paused).
 3. Right-click the tray icon and check **Start with Windows** to install the protected copy and launch it automatically at logon.
 
 ### Updates
 
-`WinCompositorGuard.exe` makes **zero background network requests** and has **no silent self-updater**. An elevated binary should never download and execute remote code on its own. Clicking **Check for Updates** in the tray menu performs a single read-only check against GitHub Releases and offers to open the release page in your browser. To update, either download a new release manually, re-run `install.ps1`, or build from source.
+**Check for Updates** checks GitHub Releases on demand. **Yes** downloads the matching release and checksum over HTTPS, verifies SHA256, then requests UAC approval for protected setup. **No** opens GitHub Releases in your normal-user browser. The checker uses a separate copy in your temporary directory so the daemon can exit during setup. It removes the downloaded installer when setup finishes and replaces the checker copy on the next check.
 
-For upgrades from **v1.0.2 or earlier**, first disable **WinCompositorGuard** in Task Scheduler and reboot. Then run the new installer or run `--install` from a freshly downloaded, verified release or a trusted MSVC build. Rebooting clears affinity changes that can outlive the old daemon. Use the same procedure with the new `--uninstall` command to retire a legacy installation without registering a new task.
+The one-line installer and direct tray install require a protected release with a stable numeric tag newer than **v1.1.0**, `WinCompositorGuard.exe`, and `SHA256SUMS.txt`. Until that release is published, build this source with MSVC. Before tagging the first protected release, update both app version constants in `src/main.cpp` to match the release tag.
 
-Setup disables the existing logon tasks before requesting a clean shutdown from a running tray or silent instance. It deletes the retired registrations before staging a new executable. The protected task targets the Program Files executable and uses that directory as its working directory. Administrators and SYSTEM control the installed files and task. Existing per-user configuration stays in `%LOCALAPPDATA%\WinCompositorGuard`. Setup leaves legacy files there for the account owner to remove after migration. Diagnostic logs stay in memory.
+Use the protected installer or a trusted MSVC build to migrate from **v1.1.0 or earlier**. Setup disables both task names and removes the legacy registration before requesting shutdown. This prevents a queued v1.1.0 launch from starting after the handoff. Setup uses the cooperative shutdown channel for v1.1.0 tray and silent instances. For v1.0.2 and earlier, setup can request a clean exit from a legacy tray running as the same elevated user, with the original executable name. If setup cannot confirm the handoff, disable **WinCompositorGuard** if it is still registered, reboot, then retry. Setup retires any previous protected registration before staging the new executable. Use the same handoff with `--uninstall` to retire either registration.
 
-Exit code 2 means the daemon has no compatible shutdown channel. Exit code 3 means the handoff ended without a clean exit. Reboot before retrying either case. For code 4, close any active tray menus and wait for maintenance to finish before retrying. For code 5, verify the installer source and have an administrator inspect the Program Files install path for unexpected permissions or redirects. For codes 6 or 9, check the task registrations and retry from the verified release. If registration succeeded but the launch request failed, code 7, run **WinCompositorGuard Protected** from Task Scheduler. If an upgrade fails after disabling an old task, leave it disabled and retry setup.
+The protected task runs the Program Files executable with that directory as its working directory. Administrators and SYSTEM control the installed files and task. Per-user configuration stays in `%LOCALAPPDATA%\WinCompositorGuard`. Setup leaves legacy files there for the account owner to remove after migration. Diagnostic logs stay in memory.
+
+| Exit code | Recovery |
+| --- | --- |
+| 2 | The active instance has no compatible shutdown channel. Disable the legacy task and reboot. |
+| 3 | The handoff ended without a clean exit. Reboot before retrying. |
+| 4 | Setup could not get maintenance access or confirm shutdown. Close tray menus or dialogs, wait for other maintenance to finish, then retry. |
+| 5 | Verify the installer source and have an administrator inspect the Program Files install path for unexpected permissions or redirects. |
+| 6, 9 | Check the task registrations and retry from a verified protected release or trusted MSVC build. |
+| 7 | Task Scheduler registered the task but did not accept the launch request. Run **WinCompositorGuard Protected** from Task Scheduler. |
+| 10 | Setup could not remove a failed registration. Inspect **WinCompositorGuard Protected** in Task Scheduler before retrying. |
+
+If an upgrade fails after disabling a task, leave it disabled while you recover.
 
 The one-shot commands `--install`, `--uninstall`, and `--heal-dwm` return the elevated command's exit code. In PowerShell, use `(Start-Process .\WinCompositorGuard.exe -ArgumentList --install -NoNewWindow -Wait -PassThru).ExitCode` to wait for the GUI executable and read its status.
 
@@ -120,11 +132,12 @@ WinCompositorGuard.exe --heal-dwm     # Trigger one clean dwm.exe restart (~300 
 
 ## Configuration
 
-On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorGuard\config.ini` for optional overrides (all protections are enabled by default):
+On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorGuard\config.ini` (open it from the tray via **Open Config**, and apply changes live without restarting via **Reload Config**):
 
 ```ini
 isolate_interactive_core = 1
 prefer_e_core = 0
+dwm_core_mask = auto
 auto_heal_dwm = 1
 dwm_heal_seconds = 12
 neutralize_runaway_prio15 = 1
@@ -135,9 +148,13 @@ auto_isolate_cpu_pct = 12
 auto_isolate_private_mb = 512
 runaway_thread_cpu_pct = 65
 excluded_processes =
-extra_low_gpu_processes =
-extra_hook_protected =
+auto_pause_processes =
+compiler_processes = rustc.exe,cargo.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe
+low_gpu_processes = python.exe,pythonw.exe,ollama.exe,llama-server.exe,ffmpeg.exe,handbrakecli.exe
+hook_protected_processes =
 ```
+
+Add heavy all-core render/benchmark tools (for example `blender.exe,cinebench.exe`) to `auto_pause_processes` to pause core isolation automatically while they run and resume when they exit.
 
 ## Safety and limits
 

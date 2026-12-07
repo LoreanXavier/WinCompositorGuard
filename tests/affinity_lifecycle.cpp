@@ -130,6 +130,37 @@ ProcSample compositor_sample(const Child& child) {
     return sample;
 }
 
+void test_auto_pause(const TestMasks& masks) {
+    Child workload(L"idle");
+    Child trigger(L"idle");
+    set_mask(workload, masks.baseline());
+    Samples samples{{workload.pid, sample_for(workload.pid)}};
+    auto cfg = test_config();
+    cfg.autoPauseProcs.insert(L"renderer.exe");
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create auto-pause shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), false, shutdown.get());
+
+    engine.step(samples, samples, 1.0);
+    check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "fixture did not acquire an affinity mask");
+    auto renderer = sample_for(trigger.pid);
+    renderer.name = L"Renderer.exe";
+    renderer.lowerName = L"renderer.exe";
+    samples.emplace(trigger.pid, std::move(renderer));
+    engine.step(samples, samples, 1.0);
+    check(cfg.paused.load() && engine.is_auto_paused() && read_mask(workload.handle()) == masks.baseline(),
+          "auto-pause did not restore the workload mask");
+
+    samples.erase(trigger.pid);
+    check(SetEvent(shutdown.get()), "signal shutdown before auto-resume");
+    engine.step(samples, samples, 1.0);
+    check(cfg.paused.load() && read_mask(workload.handle()) == masks.baseline(), "auto-resumed during shutdown");
+    check(ResetEvent(shutdown.get()), "clear shutdown for auto-resume");
+    engine.step(samples, samples, 1.0);
+    check(!cfg.paused.load() && !engine.is_auto_paused() && read_mask(workload.handle()) == masks.oneWorkloadCpu,
+          "enforcement did not resume after the configured trigger exited");
+}
+
 class AutoHealTest {
 public:
     AutoHealTest() {
@@ -548,6 +579,7 @@ int main(int argc, char** argv) {
         }
         const TestMasks masks{first, second, third};
         test_shutdown_step(masks);
+        test_auto_pause(masks);
         test_affinity(masks);
         test_handoff(masks, L"cooperative", MaintenanceAccess::Ready);
         test_handoff(masks, L"legacy", MaintenanceAccess::NoShutdownChannel);
