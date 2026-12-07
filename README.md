@@ -72,9 +72,9 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
    - **Intel / AMD hybrid CPUs (12th Gen+ / Core Ultra / Ryzen AI):** selects the last P-core by default so 240 Hz+ composition stays off shared E-core clusters; set `prefer_e_core = 1` in `config.ini` to reserve a compute E-core instead (skipping low-power SoC LP-E cores on 3-tier Core Ultra chips).
    - Automatically disables core isolation on `< 4` physical cores or `> 64`-thread multi-group workstations (Threadripper/EPYC) so multi-group apps are never confined to Group 0.
 2. **Dynamic workload classification.** Rather than relying on a hardcoded game list, a 1 Hz `NtQuerySystemInformation(5)` delta pass detects any non-OS process using `>= 12%` of a core or `>= 512 MB` private memory and confines it to `Cores 0..N-2` via `SetProcessAffinityMask`. Heavy games, browsers, capture tools, and AI runtimes stay off the compositor core automatically.
-3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/GPU apps (Python/CUDA, Ollama, FFmpeg, virtual cameras, sensor tools) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
+3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/transcode apps configured in `low_gpu_processes` (default: Python, Ollama, llama-server, FFmpeg, HandBrakeCLI) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
 4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority >= 15` for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core.
-5. **Shell and input-hook anti-demotion + compiler governor.** Prevents `sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ctfmon.exe`, and known global hotkey apps from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`rustc`, `clippy-driver`, `cargo`, `cl`, `lld`, `clang`, `msbuild`, `ninja`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
+5. **Shell and input-hook anti-demotion + compiler governor.** Prevents core Windows shell/input processes (`sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ShellExperienceHost.exe`, `ctfmon.exe`) plus any user apps listed in `hook_protected_processes` from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`compiler_processes` in `config.ini`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
 6. **Multi-monitor DWM collapse auto-heal.** A low-overhead background probe scans all active displays via `EnumDisplayDevicesW`, enumerates all DXGI adapters/outputs for VBlank and MPO telemetry (targeting the highest-refresh-rate display and auto-recovering after display hotplug/TDR), and reads the live DWM composition clock via `DwmGetCompositionTimingInfo`. On mixed refresh-rate setups (e.g. 60 Hz primary + 240 Hz secondary), stall detection compares `DwmFlush()` against the true DWM clock target so there are zero false alarms. If consecutive probes show the same DWM thread in the guard's Windows session at or above `88%` while composition stays below `35%` of its target clock for 12 seconds by default, the daemon verifies the process and thread identities and restarts the local compositor (Windows respawns a fresh compositor in ~300 ms without closing open apps) and reapplies `REALTIME` GPU priority and core affinity immediately.
 
 ## Install
@@ -95,9 +95,11 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 ### Updates
 
-`WinCompositorGuard.exe` makes **zero background network requests** and has **no silent self-updater**. An elevated binary should never download and execute remote code on its own. Clicking **Check for Updates** in the tray menu performs a single read-only check against GitHub Releases and offers to open the release page in your browser. To update, either download a new release manually, re-run `install.ps1`, or build from source.
+`WinCompositorGuard.exe` makes **zero background network requests** and never updates itself silently. When you click **Check for Updates** in the tray menu, it checks GitHub Releases once and gives you the choice to:
+- **Yes:** download the new release binary over HTTPS from `github.com/LoreanXavier/WinCompositorGuard/releases/download/`, verify its SHA256 digest against `SHA256SUMS.txt` using Windows CNG (`bcrypt`) — aborting and deleting the file on any mismatch — and run a clean handoff install automatically.
+- **No:** open the GitHub Releases page in your browser instead.
 
-`--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes. Setup stops with exit code 2 if the active instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. Releases through v1.0.2 lack the shutdown channel. To upgrade from one of those releases while it is running, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup. Reboot before starting the guard again after a forced stop, since affinity changes can outlive the daemon.
+`--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes (and also support graceful `WM_CLOSE` handoff for running v1.0.0–v1.0.2 tray instances). Setup stops with exit code 2 if a legacy headless/silent instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. If a legacy headless instance cannot be stopped cleanly, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup.
 
 The one-shot commands `--install`, `--uninstall`, and `--heal-dwm` return the elevated command's exit code. In PowerShell, use `(Start-Process .\WinCompositorGuard.exe -ArgumentList --install -NoNewWindow -Wait -PassThru).ExitCode` to wait for the GUI executable and read its status.
 
@@ -116,11 +118,12 @@ WinCompositorGuard.exe --heal-dwm     # Trigger one clean dwm.exe restart (~300 
 
 ## Configuration
 
-On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorGuard\config.ini` for optional overrides (all protections are enabled by default):
+On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorGuard\config.ini` (open it from the tray via **Open Config**, and apply changes live without restarting via **Reload Config**):
 
 ```ini
 isolate_interactive_core = 1
 prefer_e_core = 0
+dwm_core_mask = auto
 auto_heal_dwm = 1
 dwm_heal_seconds = 12
 neutralize_runaway_prio15 = 1
@@ -131,9 +134,13 @@ auto_isolate_cpu_pct = 12
 auto_isolate_private_mb = 512
 runaway_thread_cpu_pct = 65
 excluded_processes =
-extra_low_gpu_processes =
-extra_hook_protected =
+auto_pause_processes =
+compiler_processes = rustc.exe,cargo.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe
+low_gpu_processes = python.exe,pythonw.exe,ollama.exe,llama-server.exe,ffmpeg.exe,handbrakecli.exe
+hook_protected_processes =
 ```
+
+Add heavy all-core render/benchmark tools (for example `blender.exe,cinebench.exe`) to `auto_pause_processes` to pause core isolation automatically while they run and resume when they exit.
 
 ## Safety and limits
 

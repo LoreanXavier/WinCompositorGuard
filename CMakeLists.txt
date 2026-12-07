@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(WinCompositorGuard WIN32 src/main.cpp src/app.rc)
 target_compile_definitions(WinCompositorGuard PRIVATE UNICODE _UNICODE)
 set(wcg_windows_libraries
+    bcrypt
     dwmapi
     dxgi
     gdi32
