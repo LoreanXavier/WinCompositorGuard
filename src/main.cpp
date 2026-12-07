@@ -60,7 +60,6 @@ inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.2";
 inline constexpr const char*    APP_VERSION_A    = "1.0.2";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
-inline constexpr const wchar_t* SHUTDOWN_EVENT_NAME = L"Global\\WinCompositorGuard_Shutdown_v1";
 
 using UniqueHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
 
@@ -698,12 +697,12 @@ static bool write_utf16le_file(const std::wstring& path, const std::wstring& con
     return ok != FALSE;
 }
 
-class DaemonMutex {
+class NamedMutex {
 public:
-    explicit DaemonMutex(const wchar_t* name = MUTEX_NAME)
+    explicit NamedMutex(const wchar_t* name)
         : handle_(CreateMutexW(nullptr, FALSE, name), CloseHandle) {}
 
-    ~DaemonMutex() { release(); }
+    ~NamedMutex() { release(); }
 
     DWORD acquire(DWORD timeoutMs) {
         if (!handle_) return WAIT_FAILED;
@@ -725,22 +724,102 @@ private:
 
 enum class MaintenanceAccess { Ready = 0, NoShutdownChannel = 2, UncleanShutdown = 3, Unavailable = 4 };
 
-// Keep the mutex across maintenance so another daemon cannot enforce while we replace it.
-static MaintenanceAccess acquire_daemon_for_maintenance(
-        DaemonMutex& mutex, const wchar_t* eventName = SHUTDOWN_EVENT_NAME, DWORD timeoutMs = 15000) {
-    DWORD result = mutex.acquire(0);
-    if (result == WAIT_TIMEOUT) {
-        UniqueHandle request(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName), CloseHandle);
-        if (!request) {
-            // The daemon may have released the mutex while we opened the event.
-            result = mutex.acquire(0);
-            if (result == WAIT_TIMEOUT) return MaintenanceAccess::NoShutdownChannel;
-        } else {
-            if (!SetEvent(request.get())) return MaintenanceAccess::Unavailable;
-            request.reset();
-            result = mutex.acquire(timeoutMs);
+struct LifecycleNames {
+    const wchar_t* maintenance = L"Global\\WinCompositorGuard_Maintenance_v2";
+    const wchar_t* publication = L"Global\\WinCompositorGuard_Publication_v2";
+    const wchar_t* daemon = MUTEX_NAME; // Also held by releases through v1.0.2.
+    const wchar_t* shutdown = L"Global\\WinCompositorGuard_Shutdown_v2";
+};
+
+constexpr DWORD MAINTENANCE_WAIT_MS = 15000;
+constexpr DWORD PUBLICATION_WAIT_MS = 1000;
+
+enum class DaemonStart { Ready, AlreadyRunning, TaskMissing, Failed };
+
+class DaemonRegistration {
+public:
+    explicit DaemonRegistration(const LifecycleNames& names = {})
+        : names_(names), daemon_(names.daemon), request_(nullptr, CloseHandle) {}
+
+    DaemonStart start(bool (*scheduledTaskExists)() = nullptr, DWORD timeoutMs = MAINTENANCE_WAIT_MS) {
+        NamedMutex maintenance(names_.maintenance);
+        if (maintenance.acquire(timeoutMs) != WAIT_OBJECT_0) return DaemonStart::Failed;
+        // A scheduled or installer-launched start can run after a concurrent uninstall.
+        if (scheduledTaskExists && !scheduledTaskExists()) return DaemonStart::TaskMissing;
+        NamedMutex publication(names_.publication);
+        if (publication.acquire(PUBLICATION_WAIT_MS) != WAIT_OBJECT_0) return DaemonStart::Failed;
+        const DWORD acquired = daemon_.acquire(0);
+        if (acquired == WAIT_TIMEOUT) return DaemonStart::AlreadyRunning;
+        if (acquired != WAIT_OBJECT_0) return DaemonStart::Failed;
+
+        request_.reset(CreateEventW(nullptr, TRUE, FALSE, names_.shutdown));
+        // All compatible senders set and close their handle under publication, and
+        // maintenance excludes new starts until it finishes. Clear any old signal
+        // even if an old handle has kept the named object alive.
+        if (!request_ || !ResetEvent(request_.get())) {
+            request_.reset();
+            daemon_.release();
+            return DaemonStart::Failed;
         }
+        return DaemonStart::Ready;
     }
+
+    ~DaemonRegistration() {
+        if (!request_) return;
+        NamedMutex publication(names_.publication);
+        const DWORD acquired = publication.acquire(PUBLICATION_WAIT_MS);
+        if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) {
+            // Affinity has already been restored. Keep the channel visible until
+            // we release the lease if publication is unexpectedly unavailable.
+            daemon_.release();
+        }
+        request_.reset();
+        daemon_.release();
+    }
+
+    HANDLE request() const { return request_.get(); }
+
+private:
+    LifecycleNames names_;
+    NamedMutex daemon_;
+    UniqueHandle request_;
+};
+
+// Keep maintenance serialized through shutdown and task/file changes. Startup
+// takes the same gate, but daemon teardown only takes the publication mutex.
+static MaintenanceAccess acquire_daemon_for_maintenance(
+        NamedMutex& maintenance, NamedMutex& daemon, const LifecycleNames& names = {},
+        DWORD timeoutMs = MAINTENANCE_WAIT_MS) {
+    const auto started = GetTickCount64();
+    const auto remaining = [&] {
+        const auto elapsed = GetTickCount64() - started;
+        return elapsed >= timeoutMs ? 0 : timeoutMs - static_cast<DWORD>(elapsed);
+    };
+    const DWORD gate = maintenance.acquire(timeoutMs);
+    if (gate == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
+    if (gate != WAIT_OBJECT_0) return MaintenanceAccess::Unavailable;
+    {
+        NamedMutex publication(names.publication);
+        const DWORD published = publication.acquire(std::min(PUBLICATION_WAIT_MS, remaining()));
+        if (published == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
+        if (published != WAIT_OBJECT_0) return MaintenanceAccess::Unavailable;
+        const DWORD active = daemon.acquire(0);
+        if (active == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
+        if (active == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
+        if (active != WAIT_TIMEOUT) return MaintenanceAccess::Unavailable;
+
+        UniqueHandle request(OpenEventW(EVENT_MODIFY_STATE, FALSE, names.shutdown), CloseHandle);
+        if (!request) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return MaintenanceAccess::Unavailable;
+            // A legacy daemon can exit independently of publication.
+            const DWORD retry = daemon.acquire(0);
+            if (retry == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
+            if (retry == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
+            return retry == WAIT_TIMEOUT ? MaintenanceAccess::NoShutdownChannel : MaintenanceAccess::Unavailable;
+        }
+        if (!SetEvent(request.get())) return MaintenanceAccess::Unavailable;
+    }
+    const DWORD result = daemon.acquire(remaining());
     if (result == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
     if (result == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
     return MaintenanceAccess::Unavailable;
@@ -777,12 +856,14 @@ static bool launch_detached(const std::wstring& exePath, const std::wstring& arg
     return true;
 }
 
-static bool install_autostart_task(const std::wstring& exePath, std::wstring* outInstalledExe = nullptr) {
+enum class TaskInstall { Ready, CopyFailed, RegistrationFailed };
+
+static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstring* outInstalledExe = nullptr) {
     std::wstring targetDir = get_appdata_dir();
     std::wstring targetExe = targetDir + L"\\WinCompositorGuard.exe";
     if (to_lower(exePath) != to_lower(targetExe)) {
         if (!copy_file_with_retry(exePath, targetExe)) {
-            return false;
+            return TaskInstall::CopyFailed;
         }
     }
     if (outInstalledExe) *outInstalledExe = targetExe;
@@ -826,7 +907,7 @@ static bool install_autostart_task(const std::wstring& exePath, std::wstring* ou
         L"  <Actions Context=\"Author\">\r\n"
         L"    <Exec>\r\n"
         L"      <Command>" + xml_escape_w(targetExe) + L"</Command>\r\n"
-        L"      <Arguments>--tray</Arguments>\r\n"
+        L"      <Arguments>--tray --scheduled</Arguments>\r\n"
         L"    </Exec>\r\n"
         L"  </Actions>\r\n"
         L"</Task>\r\n";
@@ -840,14 +921,32 @@ static bool install_autostart_task(const std::wstring& exePath, std::wstring* ou
     if (rc != 0) {
         // Fallback: direct schtasks CLI if XML import fails on a non-standard domain/account
         std::wstring fallback = L"schtasks.exe /Create /TN \"WinCompositorGuard\" /TR \"\\\"" +
-                                targetExe + L"\\\" --tray\" /SC ONLOGON /RL HIGHEST /F";
+                                targetExe + L"\\\" --tray --scheduled\" /SC ONLOGON /RL HIGHEST /F";
         rc = run_hidden_command(fallback);
     }
-    return rc == 0;
+    return rc == 0 ? TaskInstall::Ready : TaskInstall::RegistrationFailed;
 }
 
 static bool uninstall_autostart_task() {
     return run_hidden_command(L"schtasks.exe /Delete /TN \"WinCompositorGuard\" /F") == 0;
+}
+
+static const wchar_t* set_tray_autostart(bool enabled, const LifecycleNames& names = {},
+                                       bool (*taskExists)() = is_autostart_installed) {
+    NamedMutex maintenance(names.maintenance);
+    // The shutdown loop runs on this thread. Never wait for a maintenance
+    // caller that may already be waiting for this daemon to exit.
+    if (maintenance.acquire(0) != WAIT_OBJECT_0) {
+        return L"Another maintenance operation is active or did not finish. Retry Start with Windows.";
+    }
+    if (enabled == taskExists()) return nullptr;
+    if (enabled && install_autostart_task(get_self_exe_path()) != TaskInstall::Ready) {
+        return L"Could not enable Start with Windows. Check Task Scheduler and access to the install folder.";
+    }
+    if (!enabled && !uninstall_autostart_task()) {
+        return L"Could not remove the WinCompositorGuard logon task. Check Task Scheduler and retry.";
+    }
+    return nullptr;
 }
 
 static int read_mmcss_responsiveness() {
@@ -1929,17 +2028,18 @@ static void enable_vt_console() {
 }
 
 static void attach_or_alloc_console(bool allowAlloc) {
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD ftype = (hOut && hOut != INVALID_HANDLE_VALUE) ? GetFileType(hOut) : FILE_TYPE_UNKNOWN;
-    if (ftype == FILE_TYPE_PIPE || ftype == FILE_TYPE_DISK) {
-        return; // Output is already redirected to a pipe or file
-    }
-    if (!AttachConsole(ATTACH_PARENT_PROCESS) && allowAlloc) {
-        AllocConsole();
-    }
+    const auto redirected = [](DWORD stdHandle) {
+        const DWORD type = GetFileType(GetStdHandle(stdHandle));
+        return type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK;
+    };
+    const bool stdoutRedirected = redirected(STD_OUTPUT_HANDLE);
+    const bool stderrRedirected = redirected(STD_ERROR_HANDLE);
+    if (stdoutRedirected && stderrRedirected) return;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS) && GetLastError() != ERROR_ACCESS_DENIED &&
+        (!allowAlloc || !AllocConsole())) return;
     FILE* dummy = nullptr;
-    freopen_s(&dummy, "CONOUT$", "w", stdout);
-    freopen_s(&dummy, "CONOUT$", "w", stderr);
+    if (!stdoutRedirected) freopen_s(&dummy, "CONOUT$", "w", stdout);
+    if (!stderrRedirected) freopen_s(&dummy, "CONOUT$", "w", stderr);
     enable_vt_console();
 }
 
@@ -2173,8 +2273,14 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_AUTOSTART: {
-                    if (autoStart) uninstall_autostart_task();
-                    else install_autostart_task(get_self_exe_path());
+                    if (const auto* failure = set_tray_autostart(!autoStart)) {
+                        NOTIFYICONDATAW notice = g_tray->nid;
+                        notice.uFlags = NIF_INFO;
+                        notice.dwInfoFlags = NIIF_WARNING;
+                        wcscpy_s(notice.szInfoTitle, APP_NAME);
+                        wcscpy_s(notice.szInfo, failure);
+                        Shell_NotifyIconW(NIM_MODIFY, &notice);
+                    }
                     break;
                 }
                 case ID_MENU_HEAL_DWM_NOW: {
@@ -2254,11 +2360,114 @@ static void print_help() {
         << "  --help               Show this help\n";
 }
 
+enum class OneShot { None, Install, Uninstall, Heal };
+
+constexpr DWORD INSTALL_COPY_FAILED = 5;
+constexpr DWORD TASK_REGISTRATION_FAILED = 6;
+constexpr DWORD INSTALLED_START_FAILED = 7;
+constexpr DWORD DWM_NOT_FOUND = 8;
+
+struct ChildExit {
+    std::optional<DWORD> code;
+    DWORD error = ERROR_SUCCESS;
+};
+
+static ChildExit launch_and_wait(const std::wstring& image, const wchar_t* args, const wchar_t* verb) {
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = verb;
+    launch.lpFile = image.c_str();
+    launch.lpParameters = args;
+    launch.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&launch)) return {std::nullopt, GetLastError()};
+
+    UniqueHandle child(launch.hProcess, CloseHandle);
+    if (!child) return {std::nullopt, ERROR_INVALID_HANDLE};
+    if (WaitForSingleObject(child.get(), INFINITE) != WAIT_OBJECT_0) {
+        return {std::nullopt, GetLastError()};
+    }
+    DWORD code = 0;
+    if (!GetExitCodeProcess(child.get(), &code)) return {std::nullopt, GetLastError()};
+    return {code};
+}
+
+static int report_one_shot(OneShot command, DWORD status) {
+    if (status == 0) {
+        if (command == OneShot::Uninstall) {
+            attach_or_alloc_console(false);
+            std::cout << "WinCompositorGuard startup task removed and daemon stopped.\n";
+        }
+        return 0;
+    }
+
+    attach_or_alloc_console(false);
+    switch (status) {
+        case static_cast<DWORD>(MaintenanceAccess::NoShutdownChannel):
+            std::cerr << "The active instance has no compatible shutdown channel. If it is a legacy "
+                         "version, disable its logon task and reboot before retrying.\n";
+            break;
+        case static_cast<DWORD>(MaintenanceAccess::UncleanShutdown):
+            std::cerr << "A previous operation exited without completing the affinity handoff. "
+                         "Reboot before retrying.\n";
+            break;
+        case static_cast<DWORD>(MaintenanceAccess::Unavailable):
+            std::cerr << "Could not obtain maintenance access or confirm that the daemon restored affinity. "
+                         "Wait for other maintenance to finish, close any tray menus or dialogs, then retry.\n";
+            break;
+        case INSTALL_COPY_FAILED:
+            std::cerr << "Could not copy the executable to %LOCALAPPDATA%\\WinCompositorGuard. "
+                         "Check access to the install folder and retry.\n";
+            break;
+        case TASK_REGISTRATION_FAILED:
+            std::cerr << "Could not register the WinCompositorGuard logon task. "
+                         "Check Task Scheduler and retry.\n";
+            break;
+        case INSTALLED_START_FAILED:
+            std::cerr << "The logon task was registered, but launch could not be confirmed. "
+                         "Try starting the WinCompositorGuard task in Task Scheduler.\n";
+            break;
+        case DWM_NOT_FOUND:
+            std::cerr << "Could not find a running Desktop Window Manager. Retry from an interactive Windows session.\n";
+            break;
+        default:
+            if (command == OneShot::Uninstall && status == 1) {
+                std::cerr << "Could not remove the WinCompositorGuard logon task. Check Task Scheduler and retry.\n";
+            } else if (command == OneShot::Heal && status == 1) {
+                std::cerr << "Could not restart Desktop Window Manager. Retry from an elevated interactive terminal.\n";
+            } else {
+                std::cerr << "WinCompositorGuard maintenance failed with exit code " << status << ".\n";
+            }
+    }
+    return static_cast<int>(status);
+}
+
+static DWORD run_setup(OneShot command) {
+    const LifecycleNames names;
+    NamedMutex maintenance(names.maintenance);
+    NamedMutex daemon(names.daemon);
+    const auto access = acquire_daemon_for_maintenance(maintenance, daemon, names);
+    if (access != MaintenanceAccess::Ready) return static_cast<DWORD>(access);
+    if (command == OneShot::Uninstall) return uninstall_autostart_task() ? 0 : 1;
+
+    std::wstring installedExe;
+    const auto installed = install_autostart_task(get_self_exe_path(), &installedExe);
+    if (installed == TaskInstall::CopyFailed) return INSTALL_COPY_FAILED;
+    if (installed != TaskInstall::Ready) return TASK_REGISTRATION_FAILED;
+    if (read_mmcss_responsiveness() == 0) fix_mmcss_responsiveness();
+
+    // Keep the maintenance gate until the launch request is issued. A scheduled
+    // start then takes the gate and checks that the task still exists.
+    // Prefer Task Scheduler so Start-Process -Wait won't follow the daemon.
+    if (run_hidden_command(L"schtasks.exe /Run /TN \"WinCompositorGuard\"") == 0) return 0;
+    return launch_detached(installedExe, L"--tray --scheduled") ? 0 : INSTALLED_START_FAILED;
+}
+
 // ---------------------------------------------------------------------------
 // Entry Point (Windows GUI Subsystem: zero console flash!)
 // ---------------------------------------------------------------------------
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
@@ -2270,6 +2479,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     bool uninstallMode = false;
     bool healNowMode = false;
     bool helpMode = false;
+    bool scheduledStart = false;
     bool disableCoreIsolation = false;
     std::optional<bool> autoHealOverride;
 
@@ -2279,83 +2489,76 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         else if (a == L"--once") { cfg.monitorOnly = true; onceMode = true; }
         else if (a == L"--silent" || a == L"--daemon") silentMode = true;
         else if (a == L"--tray") silentMode = false;
+        else if (a == L"--scheduled") scheduledStart = true;
         else if (a == L"--install") installMode = true;
         else if (a == L"--uninstall") uninstallMode = true;
-        else if (a == L"--heal-dwm" || a == L"--heal-dwm-now") healNowMode = true;
+        else if (a == L"--heal-dwm" || a == L"--heal-dwm-now" || a == L"--heal-now") healNowMode = true;
         else if (a == L"--auto-heal-dwm") autoHealOverride = true;
         else if (a == L"--no-auto-heal") autoHealOverride = false;
         else if (a == L"--no-core-iso") disableCoreIsolation = true;
         else if (a == L"--help" || a == L"-h" || a == L"/?") helpMode = true;
     }
+    if (argv) LocalFree(argv);
 
     if (helpMode) {
         attach_or_alloc_console(true);
         print_help();
-        if (argv) LocalFree(argv);
         return 0;
     }
 
     bool elevated = is_running_elevated();
 
-    // Auto-elevate for active/install/uninstall/heal modes when launched non-elevated
-    if (!cfg.monitorOnly && !elevated) {
-        std::wstring args;
-        for (int i = 1; i < argc; ++i) {
-            if (!args.empty()) args += L" ";
-            args += L"\"";
-            args += argv[i];
-            args += L"\"";
+    OneShot command = OneShot::None;
+    if (uninstallMode) command = OneShot::Uninstall;
+    else if (installMode) command = OneShot::Install;
+    else if (healNowMode) command = OneShot::Heal;
+
+    if (!elevated && (command != OneShot::None || !cfg.monitorOnly)) {
+        const auto self = get_self_exe_path();
+        if (command == OneShot::None) {
+            HINSTANCE res = ShellExecuteW(nullptr, L"runas", self.c_str(), commandTail, nullptr, SW_SHOWNORMAL);
+            return (reinterpret_cast<INT_PTR>(res) > 32) ? 0 : 1;
         }
-        std::wstring self = get_self_exe_path();
-        HINSTANCE res = ShellExecuteW(nullptr, L"runas", self.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
-        if (argv) LocalFree(argv);
-        return ((INT_PTR)res > 32) ? 0 : 1;
+        const auto child = launch_and_wait(self, commandTail, L"runas");
+        if (child.code) return report_one_shot(command, *child.code);
+        attach_or_alloc_console(false);
+        if (child.error == ERROR_CANCELLED) {
+            std::cerr << "Elevation was canceled. Approve the UAC prompt or retry from an elevated terminal.\n";
+        } else {
+            std::cerr << "Could not obtain the elevated command's exit status (Windows error " << child.error
+                      << "). Check permissions and retry from an elevated terminal.\n";
+        }
+        return 1;
+    }
+    if (command == OneShot::Uninstall || command == OneShot::Install) {
+        return report_one_shot(command, run_setup(command));
     }
 
-    if (argv) LocalFree(argv);
+    std::optional<NamedMutex> healGate;
+    if (command == OneShot::Heal) {
+        cfg.monitorOnly = false;
+        healGate.emplace(LifecycleNames{}.maintenance);
+        const auto gate = healGate->acquire(MAINTENANCE_WAIT_MS);
+        if (gate != WAIT_OBJECT_0) {
+            healGate.reset();
+            return report_one_shot(command, static_cast<DWORD>(gate == WAIT_ABANDONED
+                ? MaintenanceAccess::UncleanShutdown : MaintenanceAccess::Unavailable));
+        }
+    }
 
-    if (uninstallMode || installMode) {
-        DaemonMutex daemonMutex;
-        const auto access = acquire_daemon_for_maintenance(daemonMutex);
-        if (access != MaintenanceAccess::Ready) {
-            attach_or_alloc_console(false);
-            if (access == MaintenanceAccess::NoShutdownChannel) {
-                std::cerr << "The active instance has no compatible shutdown channel. If it is a legacy "
-                             "version, disable its logon task and reboot before retrying.\n";
-            } else if (access == MaintenanceAccess::UncleanShutdown) {
-                std::cerr << "The active instance exited without completing the affinity handoff. "
-                             "Reboot before retrying.\n";
-            } else {
-                std::cerr << "Could not confirm that the active instance restored affinity and stopped.\n";
-            }
-            return static_cast<int>(access);
-        }
-        if (uninstallMode) {
-            if (!uninstall_autostart_task()) return 1;
-            attach_or_alloc_console(false);
-            std::cout << "WinCompositorGuard startup task removed and daemon stopped.\n";
-            return 0;
-        }
-        std::wstring installedExe;
-        if (!install_autostart_task(get_self_exe_path(), &installedExe)) return 1;
-        if (read_mmcss_responsiveness() == 0) {
-            fix_mmcss_responsiveness();
-        }
-        daemonMutex.release();
-        // Start via Task Scheduler first so the daemon runs completely outside the
-        // installer's job/process tree (prevents PowerShell Start-Process -Wait from hanging).
-        if (run_hidden_command(L"schtasks.exe /Run /TN \"WinCompositorGuard\"") != 0) {
-            return launch_detached(installedExe, L"--tray") ? 0 : 1;
-        }
-        return 0;
+    std::optional<DaemonRegistration> daemon;
+    if (!cfg.monitorOnly && command == OneShot::None) {
+        daemon.emplace();
+        const auto started = daemon->start(scheduledStart ? is_autostart_installed : nullptr);
+        if (started != DaemonStart::Ready) return started == DaemonStart::Failed ? 1 : 0;
+        // Clean up any .old binary left over from a previous update.
+        DeleteFileW((get_self_exe_path() + L".old").c_str());
     }
 
     load_config_file(cfg);
     if (disableCoreIsolation) cfg.isolateInteractiveCore = false;
     if (autoHealOverride) cfg.autoHealDwm = *autoHealOverride;
 
-    // Clean up any .old binary left over from a previous self-update
-    DeleteFileW((get_self_exe_path() + L".old").c_str());
     // Automatically fix MMCSS SystemResponsiveness = 0 -> 10 when running elevated
     if (elevated && !cfg.monitorOnly && read_mmcss_responsiveness() == 0) {
         fix_mmcss_responsiveness();
@@ -2368,15 +2571,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     NtScanner scanner;
     StabilityEngine engine(cfg, topo, elevated);
 
-    if (healNowMode) {
+    if (command == OneShot::Heal) {
         auto snap = scanner.snapshot();
+        DWORD status = DWM_NOT_FOUND;
         for (const auto& [pid, p] : snap) {
             if (p.lowerName == L"dwm.exe") {
-                bool ok = engine.restart_dwm_cleanly(pid);
-                return ok ? 0 : 1;
+                status = engine.restart_dwm_cleanly(pid) ? 0 : 1;
+                break;
             }
         }
-        return 1;
+        healGate.reset();
+        return report_one_shot(command, status);
     }
 
     // Console monitor mode (--monitor or --once)
@@ -2404,13 +2609,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    // Enforce single active daemon instance
-    DaemonMutex daemonMutex;
-    const DWORD acquired = daemonMutex.acquire(0);
-    if (acquired != WAIT_OBJECT_0) return acquired == WAIT_TIMEOUT ? 0 : 1;
-
-    UniqueHandle shutdownRequest(CreateEventW(nullptr, TRUE, FALSE, SHUTDOWN_EVENT_NAME), CloseHandle);
-    if (!shutdownRequest || GetLastError() == ERROR_ALREADY_EXISTS) return 1;
     UniqueHandle stopWorker(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
     if (!stopWorker) return 1;
 
@@ -2456,7 +2654,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         ctx.compMon = &compMon;
         ctx.engine = &engine;
         ctx.hwnd = hwnd;
-        ctx.shutdownRequest = shutdownRequest.get();
+        ctx.shutdownRequest = daemon->request();
         ctx.iconGreen  = create_status_icon(RGB(46, 204, 113));
         ctx.iconYellow = create_status_icon(RGB(241, 196, 15));
         ctx.iconRed    = create_status_icon(RGB(231, 76, 60));
@@ -2476,7 +2674,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     for (;;) {
-        HANDLE request = shutdownRequest.get();
+        HANDLE request = daemon->request();
         const DWORD wake = hwnd
             ? MsgWaitForMultipleObjectsEx(1, &request, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
             : WaitForSingleObject(request, INFINITE);
@@ -2491,8 +2689,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
             continue;
         }
-        if (engine.set_paused(true)) break;
+        // Consume this request before attempting restoration so a later
+        // maintenance request can still wake us if restoration fails.
         ResetEvent(request);
+        if (engine.set_paused(true)) break;
     }
     SetEvent(stopWorker.get());
 

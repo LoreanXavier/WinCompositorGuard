@@ -140,18 +140,37 @@ std::wstring wide_arg(const std::string& value) {
     return {value.begin(), value.end()};
 }
 
+struct TestLifecycleNames {
+    explicit TestLifecycleNames(const std::wstring& prefix)
+        : gate(prefix + L"-maintenance"), publication(prefix + L"-publication"),
+          daemon(prefix + L"-mutex"), request(prefix + L"-shutdown") {}
+
+    LifecycleNames get() const {
+        return {gate.c_str(), publication.c_str(), daemon.c_str(), request.c_str()};
+    }
+
+    std::wstring gate, publication, daemon, request;
+};
+
+std::wstring test_prefix(const std::wstring& label) {
+    return L"Local\\WcgAffinityTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + label;
+}
+
 int run_peer(const std::string& mode, const std::wstring& prefix, uint32_t workloadPid, DWORD_PTR lane) {
-    DaemonMutex daemonMutex((prefix + L"-mutex").c_str());
-    check(daemonMutex.acquire(0) == WAIT_OBJECT_0, "stand-in owns its daemon mutex");
+    const TestLifecycleNames testNames(prefix);
+    const auto names = testNames.get();
     UniqueHandle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, (prefix + L"-ready").c_str()), CloseHandle);
     check(!!ready, "open peer ready event");
     if (mode == "legacy") {
+        UniqueHandle lease(CreateMutexW(nullptr, TRUE, names.daemon), CloseHandle);
+        check(lease && GetLastError() != ERROR_ALREADY_EXISTS, "legacy stand-in owns its daemon mutex");
         check(SetEvent(ready.get()), "publish legacy stand-in readiness");
         Sleep(INFINITE);
+        return 0;
     }
 
-    UniqueHandle request(CreateEventW(nullptr, TRUE, FALSE, (prefix + L"-shutdown").c_str()), CloseHandle);
-    check(!!request, "create peer shutdown channel");
+    DaemonRegistration registration(names);
+    check(registration.start() == DaemonStart::Ready, "stand-in published its shutdown channel");
     auto cfg = test_config();
     CpuTopology topo{};
     topo.workloadLaneMask = lane;
@@ -162,7 +181,12 @@ int run_peer(const std::string& mode, const std::wstring& prefix, uint32_t workl
         check(engine.total_affinity_isolated() == 1, "stand-in applied workload affinity");
     }
     check(SetEvent(ready.get()), "publish peer readiness");
-    check(WaitForSingleObject(request.get(), waitMs) == WAIT_OBJECT_0, "peer received shutdown request");
+    check(WaitForSingleObject(registration.request(), waitMs) == WAIT_OBJECT_0, "peer received shutdown request");
+    if (mode == "blocked") {
+        UniqueHandle exitAllowed(OpenEventW(SYNCHRONIZE, FALSE, (prefix + L"-allow-exit").c_str()), CloseHandle);
+        check(exitAllowed && WaitForSingleObject(exitAllowed.get(), waitMs) == WAIT_OBJECT_0,
+              "wait for permission to finish handoff");
+    }
     if (mode == "stalled") Sleep(INFINITE);
     if (mode == "crash") ExitProcess(1);
     check(engine.set_paused(true), "peer restored affinities before releasing mutex");
@@ -173,9 +197,9 @@ void test_handoff(const TestMasks& masks, const std::wstring& mode, MaintenanceA
     Child workload(L"idle");
     set_mask(workload, masks.baseline());
 
-    const auto prefix = L"Local\\WcgAffinityTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + mode;
-    const auto mutexName = prefix + L"-mutex";
-    const auto eventName = prefix + L"-shutdown";
+    const auto prefix = test_prefix(mode);
+    const TestLifecycleNames testNames(prefix);
+    const auto names = testNames.get();
     UniqueHandle ready(CreateEventW(nullptr, TRUE, FALSE, (prefix + L"-ready").c_str()), CloseHandle);
     check(!!ready, "create peer ready event");
     Child peer(mode + L" " + prefix + L" " + std::to_wstring(workload.pid) +
@@ -185,16 +209,17 @@ void test_handoff(const TestMasks& masks, const std::wstring& mode, MaintenanceA
         check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "peer owned a changed mask");
     }
 
-    DaemonMutex maintenance(mutexName.c_str());
+    NamedMutex maintenance(names.maintenance);
+    NamedMutex daemon(names.daemon);
     const DWORD timeout = mode == L"stalled" ? 50 : waitMs;
-    check(acquire_daemon_for_maintenance(maintenance, eventName.c_str(), timeout) == expected,
+    check(acquire_daemon_for_maintenance(maintenance, daemon, names, timeout) == expected,
           "unexpected maintenance result");
     const auto expectedMask = mode == L"crash" ? masks.oneWorkloadCpu : masks.baseline();
     check(read_mask(workload.handle()) == expectedMask, "incorrect workload affinity after handoff");
     if (mode == L"cooperative") {
         DWORD result = WAIT_FAILED;
         std::thread waiter([&] {
-            DaemonMutex competitor(mutexName.c_str());
+            NamedMutex competitor(names.daemon);
             result = competitor.acquire(0);
         });
         waiter.join();
@@ -202,6 +227,93 @@ void test_handoff(const TestMasks& masks, const std::wstring& mode, MaintenanceA
     }
     if (mode == L"legacy" || mode == L"stalled") {
         check(WaitForSingleObject(peer.handle(), 0) == WAIT_TIMEOUT, "failed handoff terminated the predecessor");
+    }
+}
+
+void test_concurrent_handoff() {
+    const auto prefix = test_prefix(L"concurrent");
+    const TestLifecycleNames testNames(prefix);
+    const auto names = testNames.get();
+    UniqueHandle ready(CreateEventW(nullptr, TRUE, FALSE, (prefix + L"-ready").c_str()), CloseHandle);
+    UniqueHandle allowExit(CreateEventW(nullptr, TRUE, FALSE, (prefix + L"-allow-exit").c_str()), CloseHandle);
+    check(ready && allowExit, "create predecessor control events");
+    Child predecessor(L"blocked " + prefix + L" 0 0");
+    check(WaitForSingleObject(ready.get(), waitMs) == WAIT_OBJECT_0, "wait for predecessor readiness");
+    UniqueHandle stale(OpenEventW(SYNCHRONIZE, FALSE, names.shutdown), CloseHandle);
+    check(!!stale, "retain a handle to the predecessor's event");
+    auto first = MaintenanceAccess::Unavailable;
+    std::jthread maintainer([&] {
+        NamedMutex maintenance(names.maintenance);
+        NamedMutex daemon(names.daemon);
+        first = acquire_daemon_for_maintenance(maintenance, daemon, names, waitMs);
+    });
+    check(WaitForSingleObject(stale.get(), waitMs) == WAIT_OBJECT_0, "first maintenance signaled the predecessor");
+    {
+        NamedMutex secondGate(names.maintenance);
+        NamedMutex secondDaemon(names.daemon);
+        check(acquire_daemon_for_maintenance(secondGate, secondDaemon, names, 0) == MaintenanceAccess::Unavailable,
+              "overlapping maintenance was mistaken for a legacy daemon");
+        DaemonRegistration earlyStart(names);
+        check(earlyStart.start(nullptr, 0) == DaemonStart::Failed, "startup bypassed active maintenance");
+        check(set_tray_autostart(true, names, [] { return true; }) != nullptr,
+              "tray autostart bypassed active maintenance");
+    }
+    check(SetEvent(allowExit.get()), "allow predecessor to complete handoff");
+    maintainer.join();
+    check(first == MaintenanceAccess::Ready, "first maintenance acquired a clean handoff");
+    check(WaitForSingleObject(predecessor.handle(), waitMs) == WAIT_OBJECT_0, "predecessor exited");
+    check(WaitForSingleObject(stale.get(), 0) == WAIT_OBJECT_0, "predecessor's stop signal is still set");
+
+    check(ResetEvent(ready.get()), "reset peer ready event for replacement");
+    Child replacement(L"concurrent " + prefix + L" 0 0");
+    check(WaitForSingleObject(ready.get(), waitMs) == WAIT_OBJECT_0, "a retained event prevented replacement startup");
+    check(WaitForSingleObject(stale.get(), 0) == WAIT_TIMEOUT, "replacement inherited a stale stop request");
+    check(WaitForSingleObject(replacement.handle(), 0) == WAIT_TIMEOUT, "replacement stopped before a new request");
+    NamedMutex maintenance(names.maintenance);
+    NamedMutex daemon(names.daemon);
+    check(acquire_daemon_for_maintenance(maintenance, daemon, names, waitMs) == MaintenanceAccess::Ready,
+          "second maintenance reached the replacement");
+    check(WaitForSingleObject(replacement.handle(), waitMs) == WAIT_OBJECT_0, "replacement handled its own request");
+}
+
+void test_publication_and_scheduled_start() {
+    const TestLifecycleNames testNames(test_prefix(L"publication"));
+    const auto names = testNames.get();
+    {
+        NamedMutex publication(names.publication);
+        NamedMutex owner(names.daemon);
+        check(publication.acquire(0) == WAIT_OBJECT_0, "take publication lock");
+        check(owner.acquire(0) == WAIT_OBJECT_0, "take daemon lease in a publication transition");
+        // Model the point in teardown where the event has closed and the lease
+        // has not yet been released. Maintenance must return busy, not legacy.
+        auto access = MaintenanceAccess::Ready;
+        std::thread waiter([&] {
+            NamedMutex gate(names.maintenance);
+            NamedMutex daemon(names.daemon);
+            access = acquire_daemon_for_maintenance(gate, daemon, names, 0);
+        });
+        waiter.join();
+        check(access == MaintenanceAccess::Unavailable, "teardown was mistaken for a legacy daemon");
+    }
+    {
+        DaemonRegistration pending(names);
+        check(pending.start([] { return false; }) == DaemonStart::TaskMissing,
+              "scheduled start survived the task being removed");
+        NamedMutex gate(names.maintenance);
+        NamedMutex daemon(names.daemon);
+        check(acquire_daemon_for_maintenance(gate, daemon, names, 0) == MaintenanceAccess::Ready,
+              "a skipped scheduled start still took the daemon lease");
+    }
+    DaemonRegistration pending(names);
+    check(pending.start([] { return true; }) == DaemonStart::Ready, "scheduled startup could not publish");
+}
+
+void test_child_status() {
+    const auto self = get_self_exe_path();
+    for (DWORD code : {0UL, 1UL, 2UL, 3UL, 4UL, 5UL, 6UL, 7UL, 8UL, 259UL, 0xc0000005UL}) {
+        const auto args = L"exit-with " + std::to_wstring(code);
+        const auto result = launch_and_wait(self, args.c_str(), L"open");
+        check(result.code == code && result.error == ERROR_SUCCESS, "lost a one-shot child exit status");
     }
 }
 
@@ -213,11 +325,15 @@ int main(int argc, char** argv) {
             Sleep(INFINITE);
             return 0;
         }
+        if (argc == 3 && std::string(argv[1]) == "exit-with") ExitProcess(std::stoul(argv[2]));
         if (argc == 5) {
             return run_peer(argv[1], wide_arg(argv[2]), std::stoul(argv[3]),
                             static_cast<DWORD_PTR>(std::stoull(argv[4])));
         }
         check(argc == 1, "unexpected test invocation");
+        test_child_status();
+        test_concurrent_handoff();
+        test_publication_and_scheduled_start();
 
         auto available = read_mask(GetCurrentProcess());
         const auto first = available & -available;

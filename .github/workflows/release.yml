@@ -28,6 +28,10 @@ jobs:
           "$hash  WinCompositorGuard.exe" | Set-Content -Encoding ascii build\SHA256SUMS.txt
           Get-Content build\SHA256SUMS.txt
 
+      - name: Test Release build
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
       - name: Smoke test CLI help
         shell: pwsh
         run: |

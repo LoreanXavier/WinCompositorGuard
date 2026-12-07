@@ -99,6 +99,8 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 `--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes. Setup stops with exit code 2 if the active instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. Releases through v1.0.2 lack the shutdown channel. To upgrade from one of those releases while it is running, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup. Reboot before starting the guard again after a forced stop, since affinity changes can outlive the daemon.
 
+The one-shot commands `--install`, `--uninstall`, and `--heal-dwm` return the elevated command's exit code. In PowerShell, use `(Start-Process .\WinCompositorGuard.exe -ArgumentList --install -NoNewWindow -Wait -PassThru).ExitCode` to wait for the GUI executable and read its status.
+
 ### CLI flags
 
 You can inspect live metrics or control the daemon from any terminal:
