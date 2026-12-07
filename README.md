@@ -97,7 +97,7 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 `WinCompositorGuard.exe` makes **zero background network requests** and has **no silent self-updater**. An elevated binary should never download and execute remote code on its own. Clicking **Check for Updates** in the tray menu performs a single read-only check against GitHub Releases and offers to open the release page in your browser. To update, either download a new release manually, re-run `install.ps1`, or build from source.
 
-`--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes. Setup stops with exit code 2 if the active instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. A legacy instance such as 1.0.1 did not save original affinity masks. Disable the **WinCompositorGuard** task in Task Scheduler and reboot before upgrading from a running legacy release. Reboot before starting the guard again after a forced stop, since affinity changes can outlive the daemon.
+`--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes. Setup stops with exit code 2 if the active instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. Releases through v1.0.2 lack the shutdown channel. To upgrade from one of those releases while it is running, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup. Reboot before starting the guard again after a forced stop, since affinity changes can outlive the daemon.
 
 ### CLI flags
 

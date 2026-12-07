@@ -1,5 +1,5 @@
 # One-line idempotent installer / updater for WinCompositorGuard
-# Safe to run repeatedly even while an elevated copy is already running.
+# A running release through v1.0.2 requires the reboot procedure described below.
 # Usage:
 #   irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
 $ErrorActionPreference = "Stop"
@@ -38,6 +38,11 @@ Write-Host "Installing elevated zero-UAC logon task and starting WinCompositorGu
 $p = Start-Process -FilePath $tempExe -ArgumentList "--install" -Verb RunAs -Wait -PassThru
 Remove-Item -Force -ErrorAction SilentlyContinue $tempExe
 if ($p.ExitCode -ne 0) {
+    switch ($p.ExitCode) {
+        2 { throw "Setup found a running instance without a compatible shutdown channel. Disable the WinCompositorGuard task in Task Scheduler, reboot, then run this installer again." }
+        3 { throw "The previous instance stopped before completing the handoff. Reboot before retrying setup." }
+        4 { throw "Setup could not confirm shutdown. Close any WinCompositorGuard dialogs, exit from the tray if available, then retry." }
+    }
     throw "WinCompositorGuard --install failed with exit code $($p.ExitCode)."
 }
 
