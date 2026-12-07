@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(WinCompositorGuard WIN32 src/main.cpp src/app.rc)
 target_compile_definitions(WinCompositorGuard PRIVATE UNICODE _UNICODE)
-target_link_libraries(WinCompositorGuard PRIVATE
+set(wcg_windows_libraries
     dwmapi
     dxgi
     gdi32
@@ -17,10 +17,19 @@ target_link_libraries(WinCompositorGuard PRIVATE
     ole32
     winhttp
 )
+target_link_libraries(WinCompositorGuard PRIVATE ${wcg_windows_libraries})
 
 if (MINGW)
     target_compile_options(WinCompositorGuard PRIVATE -O2 -Wall -Wextra -municode)
     target_link_options(WinCompositorGuard PRIVATE -municode -static -static-libgcc -static-libstdc++ -s)
 elseif (MSVC)
     target_compile_options(WinCompositorGuard PRIVATE /O2 /W4 /EHsc /MT)
+endif()
+
+include(CTest)
+if (BUILD_TESTING)
+    add_executable(affinity_lifecycle_test tests/affinity_lifecycle.cpp)
+    target_link_libraries(affinity_lifecycle_test PRIVATE ${wcg_windows_libraries})
+    add_test(NAME affinity_lifecycle COMMAND affinity_lifecycle_test)
+    set_tests_properties(affinity_lifecycle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()
