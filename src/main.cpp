@@ -532,6 +532,8 @@ static CpuTopology detect_cpu_topology(bool preferECore) {
 // Configuration (config.ini in %LOCALAPPDATA%\WinCompositorGuard)
 // ---------------------------------------------------------------------------
 
+static std::atomic<bool> g_stop{false};
+
 struct GuardConfig {
     bool monitorOnly = false;
     std::atomic<bool> paused{false};
@@ -551,7 +553,7 @@ struct GuardConfig {
     int runawayTicksBeforeDemote = 2;
     double dwmHealCpuThreshold = 88.0;
     double dwmHealHzRatio = 0.35;
-    int dwmHealTicks = 12;
+    double dwmHealSeconds = 12.0;
 
     // Protected OS interactive processes (never isolated away from Interactive Core, never demoted)
     std::unordered_set<std::wstring> interactiveLaneProcs = {
@@ -616,6 +618,7 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "isolate_interactive_core = 1\n"
       << "prefer_e_core = 0\n"
       << "auto_heal_dwm = 1\n"
+      << "dwm_heal_seconds = 12\n"
       << "neutralize_runaway_prio15 = 1\n"
       << "enforce_gpu_priorities = 1\n"
       << "protect_shell_and_hooks = 1\n"
@@ -649,6 +652,13 @@ static void load_config_file(GuardConfig& cfg) {
             if (key == L"isolate_interactive_core") cfg.isolateInteractiveCore = asBool();
             else if (key == L"prefer_e_core") cfg.preferECore = asBool();
             else if (key == L"auto_heal_dwm") cfg.autoHealDwm = asBool();
+            else if (key == L"dwm_heal_seconds") {
+                size_t parsed = 0;
+                double seconds = std::stod(val, &parsed);
+                if (parsed == val.size() && std::isfinite(seconds) && seconds > 0) {
+                    cfg.dwmHealSeconds = seconds;
+                }
+            }
             else if (key == L"neutralize_runaway_prio15") cfg.neutralizeRunawayPrio15 = asBool();
             else if (key == L"enforce_gpu_priorities") cfg.enforceGpuPriorities = asBool();
             else if (key == L"protect_shell_and_hooks") cfg.protectShellAndHooks = asBool();
@@ -1083,224 +1093,13 @@ struct CompositorStats {
     bool valid = false;
 };
 
-class CompositorMonitor {
-public:
-    void start(bool lowOverhead = false) {
-        lowOverhead_.store(lowOverhead);
-        running_.store(true);
-        worker_ = std::thread([this]() { loop(); });
-    }
-    void set_low_overhead(bool v) { lowOverhead_.store(v); }
-    void stop() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            running_.store(false);
-        }
-        wake_.notify_one();
-        if (worker_.joinable()) worker_.join();
-    }
-    CompositorStats snapshot() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return stats_;
-    }
-
-private:
-    struct DxgiProbeState {
-        IDXGIFactory1* factory = nullptr;
-        IDXGIOutput* output = nullptr;
-        std::wstring boundDevice;
-        bool mpoSupported = false;
-        uint32_t mpoOutputs = 0;
-        uint32_t totalOutputs = 0;
-
-        void release() {
-            if (output) { output->Release(); output = nullptr; }
-            if (factory) { factory->Release(); factory = nullptr; }
-            boundDevice.clear();
-            mpoSupported = false;
-            mpoOutputs = 0;
-            totalOutputs = 0;
-        }
-
-        void acquire(const DisplayTopology& disp) {
-            release();
-            if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory) {
-                return;
-            }
-            std::wstring wantMax = to_lower(disp.maxHzDeviceName);
-            std::wstring wantPri = to_lower(disp.primaryDeviceName);
-            IDXGIOutput* priFallback = nullptr;
-            IDXGIOutput* anyFallback = nullptr;
-            bool priMpo = false;
-            bool anyMpo = false;
-
-            for (UINT aIdx = 0; ; ++aIdx) {
-                IDXGIAdapter1* adapter = nullptr;
-                if (FAILED(factory->EnumAdapters1(aIdx, &adapter)) || !adapter) break;
-                for (UINT oIdx = 0; ; ++oIdx) {
-                    IDXGIOutput* out = nullptr;
-                    if (FAILED(adapter->EnumOutputs(oIdx, &out)) || !out) break;
-                    DXGI_OUTPUT_DESC desc{};
-                    if (SUCCEEDED(out->GetDesc(&desc)) && desc.AttachedToDesktop) {
-                        totalOutputs++;
-                        bool mpo = query_output_mpo(out);
-                        if (mpo) mpoOutputs++;
-                        std::wstring dev = to_lower(desc.DeviceName);
-                        if (!output && !wantMax.empty() && dev == wantMax) {
-                            output = out;
-                            output->AddRef();
-                            boundDevice = disp.maxHzDeviceName;
-                            mpoSupported = mpo;
-                        } else if (!priFallback && !wantPri.empty() && dev == wantPri) {
-                            priFallback = out;
-                            priFallback->AddRef();
-                            priMpo = mpo;
-                        } else if (!anyFallback) {
-                            anyFallback = out;
-                            anyFallback->AddRef();
-                            anyMpo = mpo;
-                        }
-                    }
-                    out->Release();
-                }
-                adapter->Release();
-            }
-
-            if (!output) {
-                if (priFallback) {
-                    output = priFallback;
-                    priFallback = nullptr;
-                    boundDevice = disp.primaryDeviceName;
-                    mpoSupported = priMpo;
-                } else if (anyFallback) {
-                    output = anyFallback;
-                    anyFallback = nullptr;
-                    boundDevice = disp.maxHzDeviceName;
-                    mpoSupported = anyMpo;
-                }
-            }
-            if (priFallback) priFallback->Release();
-            if (anyFallback) anyFallback->Release();
-        }
-    };
-
-    void loop() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
-        DxgiProbeState dxgi{};
-        DisplayTopology disp = probe_active_displays();
-        dxgi.acquire(disp);
-        bool observedFastDwmClock = false;
-
-        while (running_.load()) {
-            // Re-read all active displays in case user switched refresh rates or plugged/unplugged a monitor
-            disp = probe_active_displays();
-            if (!dxgi.output || to_lower(dxgi.boundDevice) != to_lower(disp.maxHzDeviceName)) {
-                dxgi.acquire(disp);
-                observedFastDwmClock = false;
-            }
-
-            double composeHz = query_dwm_compose_hz();
-
-            std::vector<double> dwmSamples;
-            dwmSamples.reserve(160);
-            double tStart = qpc_now_ms();
-            double windowMs = lowOverhead_.load() ? 350.0 : 600.0;
-            while (running_.load() && (qpc_now_ms() - tStart) < windowMs && dwmSamples.size() < 120) {
-                double t0 = qpc_now_ms();
-                HRESULT hr = DwmFlush();
-                double dt = qpc_now_ms() - t0;
-                if (SUCCEEDED(hr) && dt > 0.05 && dt < 2000.0) {
-                    dwmSamples.push_back(dt);
-                } else {
-                    Sleep(15);
-                }
-            }
-
-            std::vector<double> vbSamples;
-            bool vblankFailed = false;
-            if (dxgi.output) {
-                vbSamples.reserve(48);
-                double vbStart = qpc_now_ms();
-                while (running_.load() && (qpc_now_ms() - vbStart) < 140.0 && vbSamples.size() < 36) {
-                    double t0 = qpc_now_ms();
-                    if (SUCCEEDED(dxgi.output->WaitForVBlank())) {
-                        double dt = qpc_now_ms() - t0;
-                        if (dt > 0.5 && dt < 100.0) vbSamples.push_back(dt);
-                    } else {
-                        vblankFailed = true;
-                        break;
-                    }
-                }
-            }
-            if (vblankFailed) {
-                // Re-enumerate on next cycle (handles DWM restart, TDR, or display hotplug)
-                dxgi.release();
-            }
-
-            CompositorStats st{};
-            st.mpoSupported = dxgi.mpoSupported;
-            st.mpoOutputs = dxgi.mpoOutputs;
-            st.totalOutputs = dxgi.totalOutputs;
-            st.primaryDisplayHz = disp.primaryHz;
-            st.maxDisplayHz = disp.maxHz;
-            st.activeDisplays = disp.activeDisplays;
-
-            if (!dwmSamples.empty()) {
-                std::sort(dwmSamples.begin(), dwmSamples.end());
-                double sum = 0;
-                for (double v : dwmSamples) sum += v;
-                st.dwmAvgMs = sum / dwmSamples.size();
-                st.dwmHz = (st.dwmAvgMs > 0.0) ? (1000.0 / st.dwmAvgMs) : 0.0;
-                st.dwmP95Ms = dwmSamples[std::min(dwmSamples.size() - 1, (size_t)(dwmSamples.size() * 0.95))];
-                st.dwmMaxMs = dwmSamples.back();
-                st.valid = true;
-            }
-            if (!vbSamples.empty()) {
-                double sum = 0;
-                for (double v : vbSamples) sum += v;
-                st.vblankAvgMs = sum / vbSamples.size();
-                st.vblankHz = (st.vblankAvgMs > 0.0) ? (1000.0 / st.vblankAvgMs) : 0.0;
-            }
-
-            // Determine the true DWM composition clock target so mixed-Hz multi-monitor setups
-            // (e.g. 60Hz primary + 240Hz secondary) never false-alarm when DwmFlush() ticks at
-            // the primary monitor's cadence, while still catching stalls at 240Hz if DWM ticks at 240Hz.
-            if (st.valid && disp.maxHz > disp.primaryHz && st.dwmHz > disp.primaryHz * 1.15) {
-                observedFastDwmClock = true;
-            }
-            if (composeHz >= 20.0) {
-                st.dwmTargetHz = composeHz;
-                if (observedFastDwmClock && disp.maxHz > st.dwmTargetHz * 1.15) {
-                    st.dwmTargetHz = static_cast<double>(disp.maxHz);
-                }
-            } else {
-                st.dwmTargetHz = static_cast<double>(observedFastDwmClock ? disp.maxHz : disp.primaryHz);
-            }
-
-            std::unique_lock<std::mutex> lk(mu_);
-            stats_ = st;
-            wake_.wait_for(lk, std::chrono::milliseconds(lowOverhead_.load() ? 2500 : 180),
-                           [this] { return !running_.load(); });
-        }
-
-        dxgi.release();
-    }
-
-    std::atomic<bool> lowOverhead_{false};
-    std::atomic<bool> running_{false};
-    std::thread worker_;
-    mutable std::mutex mu_;
-    std::condition_variable wake_;
-    CompositorStats stats_{};
-};
-
 // ---------------------------------------------------------------------------
 // NT Process & Thread Snapshot
 // ---------------------------------------------------------------------------
 
 struct ThreadSample {
     uint32_t tid = 0;
+    uint64_t creationTime = 0;
     int64_t totalTime100ns = 0;
     int64_t kernelTime100ns = 0;
     int32_t priority = 0;
@@ -1313,6 +1112,7 @@ struct ProcSample {
     uint64_t creationTime = 0;
     std::wstring name;
     std::wstring lowerName;
+    DWORD sessionId = 0;
     int64_t totalTime100ns = 0;
     int64_t kernelTime100ns = 0;
     int32_t basePriority = 0;
@@ -1321,6 +1121,8 @@ struct ProcSample {
     size_t workingSetBytes = 0;
     std::unordered_map<uint32_t, ThreadSample> threads;
 };
+
+using ProcessSamples = std::unordered_map<uint32_t, ProcSample>;
 
 class NtScanner {
 public:
@@ -1331,8 +1133,9 @@ public:
         buf_.resize(4 * 1024 * 1024);
     }
 
-    std::unordered_map<uint32_t, ProcSample> snapshot() {
-        std::unordered_map<uint32_t, ProcSample> out;
+    ProcessSamples snapshot(DWORD dwmSession = 0, bool* succeeded = nullptr) {
+        ProcessSamples out;
+        if (succeeded) *succeeded = false;
         if (!fnQuery_) return out;
 
         ULONG retLen = 0;
@@ -1350,7 +1153,13 @@ public:
         while (true) {
             auto* spi = reinterpret_cast<const WCG_SYSTEM_PROCESS_INFORMATION*>(buf_.data() + off);
             uint32_t pid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(spi->UniqueProcessId));
-            if (pid != 0) {
+            const auto& image = spi->ImageName;
+            constexpr wchar_t dwmName[] = L"dwm.exe";
+            const bool wanted = !dwmSession ||
+                (spi->SessionId == dwmSession && image.Buffer &&
+                 image.Length == sizeof(dwmName) - sizeof(wchar_t) &&
+                 _wcsnicmp(image.Buffer, dwmName, std::size(dwmName) - 1) == 0);
+            if (pid != 0 && wanted) {
                 ProcSample ps{};
                 ps.pid = pid;
                 ps.creationTime = static_cast<uint64_t>(spi->CreateTime.QuadPart);
@@ -1360,6 +1169,7 @@ public:
                     ps.name = L"System";
                 }
                 ps.lowerName = to_lower(ps.name);
+                ps.sessionId = spi->SessionId;
                 ps.totalTime100ns = spi->UserTime.QuadPart + spi->KernelTime.QuadPart;
                 ps.kernelTime100ns = spi->KernelTime.QuadPart;
                 ps.basePriority = spi->BasePriority;
@@ -1371,6 +1181,7 @@ public:
                     const auto& ti = spi->Threads[i];
                     ThreadSample ts{};
                     ts.tid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ti.ClientId.UniqueThread));
+                    ts.creationTime = static_cast<uint64_t>(ti.CreateTime.QuadPart);
                     ts.totalTime100ns = ti.KernelTime.QuadPart + ti.UserTime.QuadPart;
                     ts.kernelTime100ns = ti.KernelTime.QuadPart;
                     ts.priority = ti.Priority;
@@ -1383,6 +1194,7 @@ public:
             if (spi->NextEntryOffset == 0) break;
             off += spi->NextEntryOffset;
         }
+        if (succeeded) *succeeded = true;
         return out;
     }
 
@@ -1390,6 +1202,136 @@ private:
     PFN_NtQuerySystemInformation fnQuery_ = nullptr;
     std::vector<uint8_t> buf_;
 };
+
+struct DwmProcess {
+    DWORD sessionId = 0;
+    uint32_t pid = 0;
+    uint64_t creationTime = 0;
+
+    bool operator==(const DwmProcess&) const = default;
+};
+
+struct DwmThread {
+    DwmProcess process;
+    uint32_t tid = 0;
+    uint64_t creationTime = 0;
+
+    bool operator==(const DwmThread&) const = default;
+};
+
+static DWORD current_interactive_session() {
+    DWORD sessionId = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &sessionId)) return 0;
+    return sessionId;
+}
+
+static DwmProcess dwm_identity(const ProcSample& process) {
+    return {process.sessionId, process.pid, process.creationTime};
+}
+
+static const ProcSample* find_local_dwm(
+    const ProcessSamples& processes, DWORD ownSession) {
+    if (!ownSession) return nullptr;
+
+    const ProcSample* local = nullptr;
+    for (const auto& [pid, process] : processes) {
+        if (process.lowerName != L"dwm.exe" || process.sessionId != ownSession) continue;
+        if (local || !pid || process.pid != pid || !process.creationTime) return nullptr;
+        local = &process;
+    }
+    return local;
+}
+
+struct DwmCpu {
+    DwmThread hotThread;
+    double hotThreadPct = 0.0;
+};
+
+static DwmCpu sample_dwm_cpu(const ProcSample* before, const ProcSample* after, double seconds) {
+    DwmCpu cpu{};
+    if (!before || !after || dwm_identity(*before) != dwm_identity(*after) ||
+        !std::isfinite(seconds) || seconds <= 0.0) return cpu;
+
+    for (const auto& [tid, thread] : after->threads) {
+        auto previous = before->threads.find(tid);
+        if (!tid || thread.tid != tid || !thread.creationTime ||
+            previous == before->threads.end() || previous->second.creationTime != thread.creationTime ||
+            thread.totalTime100ns <= previous->second.totalTime100ns) continue;
+
+        double pct = (thread.totalTime100ns - previous->second.totalTime100ns) / (seconds * 100000.0);
+        if (pct > cpu.hotThreadPct) cpu = {{dwm_identity(*after), tid, thread.creationTime}, pct};
+    }
+    return cpu;
+}
+
+// Low-overhead probes sleep 2.5 s between windows. Allow for normal probe
+// and scheduling overhead, while discarding evidence across longer gaps.
+constexpr double DWM_MAX_OBSERVATION_AGE_MS = 4000.0;
+
+class DwmStall {
+public:
+    bool observe(const DwmThread& thread, bool unhealthy, double startMs, double endMs,
+                 double nowMs, double requiredSeconds) {
+        if (!unhealthy || !thread.tid || !(startMs < endMs && endMs <= nowMs) ||
+            endMs - startMs > DWM_MAX_OBSERVATION_AGE_MS ||
+            nowMs - endMs > DWM_MAX_OBSERVATION_AGE_MS) {
+            reset();
+            return false;
+        }
+        if (thread == thread_ && endMs == lastEndMs_) return false;
+        if (thread != thread_ || startMs < lastEndMs_ ||
+            startMs - lastEndMs_ > DWM_MAX_OBSERVATION_AGE_MS) {
+            thread_ = thread;
+            firstEndMs_ = endMs;
+        }
+        lastEndMs_ = endMs;
+        // Start the clock at the first confirmed bad observation.
+        return endMs - firstEndMs_ >= requiredSeconds * 1000.0;
+    }
+
+    void reset() { *this = {}; }
+
+private:
+    DwmThread thread_{};
+    double firstEndMs_ = 0.0;
+    double lastEndMs_ = 0.0;
+};
+
+static uint64_t filetime_ticks(FILETIME stamp) {
+    return (static_cast<uint64_t>(stamp.dwHighDateTime) << 32) | stamp.dwLowDateTime;
+}
+
+static std::wstring system_dwm_image() {
+    wchar_t systemDir[MAX_PATH]{};
+    const UINT systemLength = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (!systemLength || systemLength >= MAX_PATH) return {};
+    return std::wstring(systemDir, systemLength) + L"\\dwm.exe";
+}
+
+static bool matches_dwm_process(HANDLE process, const DwmProcess& target,
+                                const std::wstring& expected = system_dwm_image()) {
+    DWORD sessionId = 0;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!target.sessionId || !target.creationTime || GetProcessId(process) != target.pid ||
+        !ProcessIdToSessionId(target.pid, &sessionId) || sessionId != target.sessionId ||
+        !GetProcessTimes(process, &created, &exited, &kernel, &user) ||
+        filetime_ticks(created) != target.creationTime) return false;
+
+    wchar_t image[MAX_PATH]{};
+    DWORD imageLength = MAX_PATH;
+    if (expected.empty() || !QueryFullProcessImageNameW(process, 0, image, &imageLength)) return false;
+
+    return CompareStringOrdinal(image, static_cast<int>(imageLength), expected.c_str(),
+                                static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+}
+
+static bool matches_dwm_thread(HANDLE thread, const DwmThread& target) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    return target.creationTime && GetThreadId(thread) == target.tid &&
+        GetProcessIdOfThread(thread) == target.process.pid &&
+        GetThreadTimes(thread, &created, &exited, &kernel, &user) &&
+        filetime_ticks(created) == target.creationTime;
+}
 
 // ---------------------------------------------------------------------------
 // Core Enforcement Engine
@@ -1407,14 +1349,15 @@ struct TickSummary {
     uint32_t dwmPid = 0;
     double dwmPrivMb = 0.0;
     double totalCpuPct = 0.0;
-    int dwmBadStreak = 0;
     std::vector<std::string> hotRunaways;
 };
 
+enum class DwmRestart : DWORD { Restarted = 0, Failed = 1, NotFound = 8 };
+
 class StabilityEngine {
 public:
-    StabilityEngine(GuardConfig& cfg, const CpuTopology& topo, bool elevated)
-        : cfg_(cfg), topo_(topo), elevated_(elevated) {
+    StabilityEngine(GuardConfig& cfg, const CpuTopology& topo, bool elevated, HANDLE shutdownRequest = nullptr)
+        : cfg_(cfg), topo_(topo), elevated_(elevated), shutdownRequest_(shutdownRequest) {
         HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
         if (gdi) {
             fnSetGpuPrio_ = reinterpret_cast<PFN_D3DKMTSetProcessSchedulingPriorityClass>(
@@ -1427,19 +1370,33 @@ public:
         }
     }
 
+#ifdef WCG_AFFINITY_LIFECYCLE_TEST
+    // The test supplies candidates from disposable children and verifies the test executable's image.
+    void use_dwm_test_snapshot(const ProcessSamples& samples) { testDwmSamples_ = &samples; }
+#endif
+
     TickSummary step(
-        const std::unordered_map<uint32_t, ProcSample>& prev,
-        const std::unordered_map<uint32_t, ProcSample>& cur,
-        double dtSec,
-        const CompositorStats& comp) {
+        const ProcessSamples& prev,
+        const ProcessSamples& cur,
+        double dtSec) {
 
         std::lock_guard<std::mutex> lk(mu_);
         TickSummary sum{};
-        if (dtSec <= 0.05) return sum;
+        if (dtSec <= 0.05 || shutdown_pending()) return sum;
 
         DWORD fgPid = 0;
         if (HWND fg = GetForegroundWindow()) {
             GetWindowThreadProcessId(fg, &fgPid);
+        }
+
+        const auto sessionId = current_interactive_session();
+        const auto* localDwm = find_local_dwm(cur, sessionId);
+        const auto dwmCpu = sample_dwm_cpu(find_local_dwm(prev, sessionId), localDwm, dtSec);
+        if (localDwm) {
+            sum.dwmPid = localDwm->pid;
+            sum.dwmPrivMb = localDwm->privateBytes / (1024.0 * 1024.0);
+            sum.dwmHotTid = dwmCpu.hotThread.tid;
+            sum.dwmHotTidCpuPct = dwmCpu.hotThreadPct;
         }
 
         double totalCorePct = 0.0;
@@ -1457,19 +1414,8 @@ public:
             totalCorePct += procCorePct;
             double privMb = p2.privateBytes / (1024.0 * 1024.0);
 
-            if (p2.lowerName == L"dwm.exe") {
-                sum.dwmPid = pid;
+            if (&p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
                 sum.dwmCpuPct = procCorePct;
-                sum.dwmPrivMb = privMb;
-                for (const auto& [tid, t2] : p2.threads) {
-                    auto tit = p1.threads.find(tid);
-                    if (tit == p1.threads.end()) continue;
-                    double tPct = (t2.totalTime100ns - tit->second.totalTime100ns) / (dtSec * 100000.0);
-                    if (tPct > sum.dwmHotTidCpuPct) {
-                        sum.dwmHotTidCpuPct = tPct;
-                        sum.dwmHotTid = tid;
-                    }
-                }
             }
 
             bool isExcluded = cfg_.excludedProcs.count(p2.lowerName) > 0;
@@ -1583,41 +1529,44 @@ public:
 
         sum.totalCpuPct = totalCorePct / std::max(1, topo_.logicalProcessors);
 
-        // 5. DWM Collapse Detection & Auto-Heal
-        bool dwmCollapsed = false;
-        double refHz = (comp.dwmTargetHz > 30.0)
-            ? comp.dwmTargetHz
-            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
-        if (comp.valid && refHz > 30.0) {
-            double ratio = comp.dwmHz / refHz;
-            if (sum.dwmHotTidCpuPct >= cfg_.dwmHealCpuThreshold && ratio < cfg_.dwmHealHzRatio) {
-                dwmCollapsed = true;
-            }
-        }
-        if (dwmCollapsed) dwmBadStreak_++;
-        else dwmBadStreak_ = std::max(0, dwmBadStreak_ - 1);
-        sum.dwmBadStreak = dwmBadStreak_;
-
-        if (!cfg_.monitorOnly && !cfg_.paused.load() && cfg_.autoHealDwm &&
-            dwmBadStreak_ >= cfg_.dwmHealTicks && sum.dwmPid != 0) {
-            log("AUTO-HEAL: DWM stalled (" + std::to_string((int)comp.dwmHz) + "Hz / " +
-                std::to_string((int)refHz) + "Hz, hotTID=" + std::to_string((int)sum.dwmHotTidCpuPct) +
-                "%). Performing clean DWM reset...");
-            restart_dwm_unlocked(sum.dwmPid);
-        }
-
-        lastSummary_ = sum;
         return sum;
     }
 
-    bool restart_dwm_cleanly(uint32_t dwmPid) {
+    void observe_dwm(const DwmCpu& cpu, const CompositorStats& comp, double startMs, double endMs) {
         std::lock_guard<std::mutex> lk(mu_);
-        return restart_dwm_unlocked(dwmPid);
+        if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || !cfg_.autoHealDwm ||
+            shutdown_pending() || startMs < observeDwmAfterMs_) {
+            dwmStall_.reset();
+            return;
+        }
+
+        const double refHz = (comp.dwmTargetHz > 30.0)
+            ? comp.dwmTargetHz
+            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
+        const bool unhealthy = comp.valid && comp.dwmHz > 0.0 && refHz > 30.0 &&
+            cpu.hotThreadPct >= cfg_.dwmHealCpuThreshold && comp.dwmHz / refHz < cfg_.dwmHealHzRatio;
+
+        if (dwmStall_.observe(cpu.hotThread, unhealthy, startMs, endMs, qpc_now_ms(), cfg_.dwmHealSeconds)) {
+            log("AUTO-HEAL: DWM stalled (" + std::to_string((int)comp.dwmHz) + "Hz / " +
+                std::to_string((int)refHz) + "Hz, hot thread " + std::to_string(cpu.hotThread.tid) +
+                " at " + std::to_string((int)cpu.hotThreadPct) + "%). Checking recovery target...");
+            dwmStall_.reset();
+            restart_dwm_unlocked(&cpu.hotThread, endMs);
+        }
+    }
+
+    DwmRestart restart_dwm_cleanly() {
+        std::lock_guard<std::mutex> lk(mu_);
+        dwmStall_.reset();
+        const auto result = restart_dwm_unlocked();
+        observeDwmAfterMs_ = qpc_now_ms();
+        return result;
     }
 
     bool set_paused(bool paused) {
         std::lock_guard<std::mutex> lk(mu_);
         cfg_.paused.store(true);
+        dwmStall_.reset();
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
             const auto& owned = it->second;
             HANDLE process = owned.process.get();
@@ -1632,18 +1581,16 @@ public:
                 ++it;
             }
         }
+        observeDwmAfterMs_ = qpc_now_ms();
         if (!affinityApplied_.empty()) {
             log("Could not restore every owned affinity mask. Enforcement remains paused.");
             return false;
         }
+        if (!paused && shutdown_pending()) return false;
         cfg_.paused.store(paused);
         return true;
     }
 
-    TickSummary last_summary() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return lastSummary_;
-    }
     std::vector<ActionLogEntry> logs_copy() const {
         std::lock_guard<std::mutex> lk(mu_);
         return logs_;
@@ -1654,22 +1601,67 @@ public:
     void add_log(const std::string& msg) { std::lock_guard<std::mutex> lk(mu_); log(msg); }
 
 private:
-    bool restart_dwm_unlocked(uint32_t dwmPid) {
-        if (!elevated_ || dwmPid == 0) return false;
-        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, dwmPid);
-        if (!h) {
-            log("OpenProcess(PROCESS_TERMINATE) on dwm.exe failed, err=" + std::to_string(GetLastError()));
-            return false;
+    bool shutdown_pending() const {
+        return g_stop.load() ||
+            (shutdownRequest_ && WaitForSingleObject(shutdownRequest_, 0) != WAIT_TIMEOUT);
+    }
+
+    DwmRestart restart_dwm_unlocked(const DwmThread* expectedThread = nullptr, double observationEndMs = 0.0) {
+        if (!elevated_ || shutdown_pending()) return DwmRestart::Failed;
+
+        const auto ownSession = current_interactive_session();
+        if (!ownSession) return DwmRestart::NotFound;
+#ifdef WCG_AFFINITY_LIFECYCLE_TEST
+        if (!testDwmSamples_) return DwmRestart::Failed;
+        const auto& processes = *testDwmSamples_;
+        const auto expectedImage = get_self_exe_path();
+#else
+        bool scanned = false;
+        const auto processes = NtScanner{}.snapshot(ownSession, &scanned);
+        if (!scanned) {
+            log("DWM recovery skipped: could not read the process snapshot.");
+            return DwmRestart::Failed;
         }
-        BOOL ok = TerminateProcess(h, 0);
-        CloseHandle(h);
-        if (ok) {
-            gpuPrioApplied_.erase(dwmPid);
-            powerThrottleDisabledPids_.erase(dwmPid);
-            dwmBadStreak_ = 0;
-            log("Cleanly restarted dwm.exe (Windows respawns fresh compositor in ~300ms).");
+        const auto expectedImage = system_dwm_image();
+#endif
+        const auto* local = find_local_dwm(processes, ownSession);
+        if (!local || (expectedThread && dwm_identity(*local) != expectedThread->process)) {
+            log("DWM recovery skipped: no matching compositor in the guard's session.");
+            return processes.empty() ? DwmRestart::NotFound : DwmRestart::Failed;
         }
-        return ok != FALSE;
+
+        const auto target = dwm_identity(*local);
+        UniqueHandle process(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION |
+                                         SYNCHRONIZE, FALSE, target.pid), CloseHandle);
+        if (!process || !matches_dwm_process(process.get(), target, expectedImage)) {
+            log("DWM recovery skipped: could not verify the compositor process.");
+            return DwmRestart::Failed;
+        }
+
+        UniqueHandle thread(nullptr, CloseHandle);
+        if (expectedThread) {
+            thread.reset(OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, expectedThread->tid));
+            if (!thread || !matches_dwm_thread(thread.get(), *expectedThread)) {
+                log("DWM recovery skipped: the observed hot thread could not be verified.");
+                return DwmRestart::Failed;
+            }
+        }
+
+        // Act on the verified handle so PID reuse cannot redirect recovery.
+        if (current_interactive_session() != target.sessionId ||
+            (expectedThread && (WaitForSingleObject(thread.get(), 0) != WAIT_TIMEOUT ||
+                                qpc_now_ms() - observationEndMs > DWM_MAX_OBSERVATION_AGE_MS)) ||
+            WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT || shutdown_pending()) return DwmRestart::Failed;
+
+        if (!TerminateProcess(process.get(), 0)) {
+            log("DWM recovery failed, err=" + std::to_string(GetLastError()));
+            return DwmRestart::Failed;
+        }
+
+        log("Cleanly restarted dwm.exe (Windows respawns fresh compositor in ~300ms).");
+        gpuPrioApplied_.erase(target.pid);
+        powerThrottleDisabledPids_.erase(target.pid);
+        return DwmRestart::Restarted;
     }
 
     void log(const std::string& msg) {
@@ -1799,6 +1791,10 @@ private:
     GuardConfig& cfg_;
     CpuTopology topo_;
     bool elevated_ = false;
+    HANDLE shutdownRequest_ = nullptr;
+#ifdef WCG_AFFINITY_LIFECYCLE_TEST
+    const ProcessSamples* testDwmSamples_ = nullptr;
+#endif
     PFN_D3DKMTSetProcessSchedulingPriorityClass fnSetGpuPrio_ = nullptr;
     PFN_SetProcessInformation fnSetProcInfo_ = nullptr;
 
@@ -1814,9 +1810,233 @@ private:
     std::unordered_set<uint32_t> accessDeniedPids_;
     std::unordered_set<uint32_t> accessDeniedTids_;
     std::vector<ActionLogEntry> logs_;
-    TickSummary lastSummary_{};
     int totalNeutralized_ = 0;
-    int dwmBadStreak_ = 0;
+    DwmStall dwmStall_;
+    double observeDwmAfterMs_ = 0.0;
+};
+
+class CompositorMonitor {
+public:
+    void start(bool lowOverhead, StabilityEngine* recovery = nullptr) {
+        lowOverhead_.store(lowOverhead);
+        running_.store(true);
+        worker_ = std::thread([this, recovery]() { loop(recovery); });
+    }
+    void set_low_overhead(bool v) { lowOverhead_.store(v); }
+    void stop() {
+        running_.store(false);
+        if (worker_.joinable()) worker_.join();
+    }
+    CompositorStats snapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return stats_;
+    }
+
+private:
+    struct DxgiProbeState {
+        IDXGIFactory1* factory = nullptr;
+        IDXGIOutput* output = nullptr;
+        std::wstring boundDevice;
+        bool mpoSupported = false;
+        uint32_t mpoOutputs = 0;
+        uint32_t totalOutputs = 0;
+
+        void release() {
+            if (output) { output->Release(); output = nullptr; }
+            if (factory) { factory->Release(); factory = nullptr; }
+            boundDevice.clear();
+            mpoSupported = false;
+            mpoOutputs = 0;
+            totalOutputs = 0;
+        }
+
+        void acquire(const DisplayTopology& disp) {
+            release();
+            if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory) {
+                return;
+            }
+            std::wstring wantMax = to_lower(disp.maxHzDeviceName);
+            std::wstring wantPri = to_lower(disp.primaryDeviceName);
+            IDXGIOutput* priFallback = nullptr;
+            IDXGIOutput* anyFallback = nullptr;
+            bool priMpo = false;
+            bool anyMpo = false;
+
+            for (UINT aIdx = 0; ; ++aIdx) {
+                IDXGIAdapter1* adapter = nullptr;
+                if (FAILED(factory->EnumAdapters1(aIdx, &adapter)) || !adapter) break;
+                for (UINT oIdx = 0; ; ++oIdx) {
+                    IDXGIOutput* out = nullptr;
+                    if (FAILED(adapter->EnumOutputs(oIdx, &out)) || !out) break;
+                    DXGI_OUTPUT_DESC desc{};
+                    if (SUCCEEDED(out->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                        totalOutputs++;
+                        bool mpo = query_output_mpo(out);
+                        if (mpo) mpoOutputs++;
+                        std::wstring dev = to_lower(desc.DeviceName);
+                        if (!output && !wantMax.empty() && dev == wantMax) {
+                            output = out;
+                            output->AddRef();
+                            boundDevice = disp.maxHzDeviceName;
+                            mpoSupported = mpo;
+                        } else if (!priFallback && !wantPri.empty() && dev == wantPri) {
+                            priFallback = out;
+                            priFallback->AddRef();
+                            priMpo = mpo;
+                        } else if (!anyFallback) {
+                            anyFallback = out;
+                            anyFallback->AddRef();
+                            anyMpo = mpo;
+                        }
+                    }
+                    out->Release();
+                }
+                adapter->Release();
+            }
+
+            if (!output) {
+                if (priFallback) {
+                    output = priFallback;
+                    priFallback = nullptr;
+                    boundDevice = disp.primaryDeviceName;
+                    mpoSupported = priMpo;
+                } else if (anyFallback) {
+                    output = anyFallback;
+                    anyFallback = nullptr;
+                    boundDevice = disp.maxHzDeviceName;
+                    mpoSupported = anyMpo;
+                }
+            }
+            if (priFallback) priFallback->Release();
+            if (anyFallback) anyFallback->Release();
+        }
+    };
+
+    void loop(StabilityEngine* recovery) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+        DxgiProbeState dxgi{};
+        DisplayTopology disp = probe_active_displays();
+        dxgi.acquire(disp);
+        bool observedFastDwmClock = false;
+
+        std::optional<NtScanner> scanner;
+        if (recovery) scanner.emplace();
+        while (running_.load()) {
+            // Re-read all active displays in case user switched refresh rates or plugged/unplugged a monitor
+            disp = probe_active_displays();
+            if (!dxgi.output || to_lower(dxgi.boundDevice) != to_lower(disp.maxHzDeviceName)) {
+                dxgi.acquire(disp);
+                observedFastDwmClock = false;
+            }
+
+            // Pair CPU deltas with this probe's DwmFlush window.
+            const DWORD sessionId = scanner ? current_interactive_session() : 0;
+            const double cpuStartMs = qpc_now_ms();
+            const auto before = sessionId ? scanner->snapshot(sessionId) : ProcessSamples{};
+            double composeHz = query_dwm_compose_hz();
+
+            std::vector<double> dwmSamples;
+            dwmSamples.reserve(160);
+            double tStart = qpc_now_ms();
+            double windowMs = lowOverhead_.load() ? 350.0 : 600.0;
+            while (running_.load() && (qpc_now_ms() - tStart) < windowMs && dwmSamples.size() < 120) {
+                double t0 = qpc_now_ms();
+                HRESULT hr = DwmFlush();
+                double dt = qpc_now_ms() - t0;
+                if (SUCCEEDED(hr) && dt > 0.05 && dt < 2000.0) {
+                    dwmSamples.push_back(dt);
+                } else {
+                    Sleep(15);
+                }
+            }
+
+            DwmCpu cpu{};
+            if (sessionId && current_interactive_session() == sessionId) {
+                const auto after = scanner->snapshot(sessionId);
+                const double cpuSeconds = (qpc_now_ms() - cpuStartMs) / 1000.0;
+                cpu = sample_dwm_cpu(find_local_dwm(before, sessionId), find_local_dwm(after, sessionId),
+                                     cpuSeconds);
+            }
+            const double cpuEndMs = qpc_now_ms();
+
+            std::vector<double> vbSamples;
+            bool vblankFailed = false;
+            if (dxgi.output) {
+                vbSamples.reserve(48);
+                double vbStart = qpc_now_ms();
+                while (running_.load() && (qpc_now_ms() - vbStart) < 140.0 && vbSamples.size() < 36) {
+                    double t0 = qpc_now_ms();
+                    if (SUCCEEDED(dxgi.output->WaitForVBlank())) {
+                        double dt = qpc_now_ms() - t0;
+                        if (dt > 0.5 && dt < 100.0) vbSamples.push_back(dt);
+                    } else {
+                        vblankFailed = true;
+                        break;
+                    }
+                }
+            }
+            if (vblankFailed) {
+                // Re-enumerate on next cycle (handles DWM restart, TDR, or display hotplug)
+                dxgi.release();
+            }
+
+            CompositorStats st{};
+            st.mpoSupported = dxgi.mpoSupported;
+            st.mpoOutputs = dxgi.mpoOutputs;
+            st.totalOutputs = dxgi.totalOutputs;
+            st.primaryDisplayHz = disp.primaryHz;
+            st.maxDisplayHz = disp.maxHz;
+            st.activeDisplays = disp.activeDisplays;
+
+            if (!dwmSamples.empty()) {
+                std::sort(dwmSamples.begin(), dwmSamples.end());
+                double sum = 0;
+                for (double v : dwmSamples) sum += v;
+                st.dwmAvgMs = sum / dwmSamples.size();
+                st.dwmHz = (st.dwmAvgMs > 0.0) ? (1000.0 / st.dwmAvgMs) : 0.0;
+                st.dwmP95Ms = dwmSamples[std::min(dwmSamples.size() - 1, (size_t)(dwmSamples.size() * 0.95))];
+                st.dwmMaxMs = dwmSamples.back();
+                st.valid = true;
+            }
+            if (!vbSamples.empty()) {
+                double sum = 0;
+                for (double v : vbSamples) sum += v;
+                st.vblankAvgMs = sum / vbSamples.size();
+                st.vblankHz = (st.vblankAvgMs > 0.0) ? (1000.0 / st.vblankAvgMs) : 0.0;
+            }
+
+            // Determine the true DWM composition clock target so mixed-Hz multi-monitor setups
+            // (e.g. 60Hz primary + 240Hz secondary) never false-alarm when DwmFlush() ticks at
+            // the primary monitor's cadence, while still catching stalls at 240Hz if DWM ticks at 240Hz.
+            if (st.valid && disp.maxHz > disp.primaryHz && st.dwmHz > disp.primaryHz * 1.15) {
+                observedFastDwmClock = true;
+            }
+            if (composeHz >= 20.0) {
+                st.dwmTargetHz = composeHz;
+                if (observedFastDwmClock && disp.maxHz > st.dwmTargetHz * 1.15) {
+                    st.dwmTargetHz = static_cast<double>(disp.maxHz);
+                }
+            } else {
+                st.dwmTargetHz = static_cast<double>(observedFastDwmClock ? disp.maxHz : disp.primaryHz);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stats_ = st;
+            }
+            if (recovery && running_.load()) recovery->observe_dwm(cpu, st, cpuStartMs, cpuEndMs);
+            Sleep(lowOverhead_.load() ? 2500 : 180);
+        }
+
+        dxgi.release();
+    }
+
+    std::atomic<bool> lowOverhead_{false};
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+    mutable std::mutex mu_;
+    CompositorStats stats_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -2009,7 +2229,6 @@ static HICON create_status_icon(COLORREF accentColor) {
 // Console Rendering (for --monitor / --once / Tray "Open Live Dashboard")
 // ---------------------------------------------------------------------------
 
-static std::atomic<bool> g_stop{false};
 
 static BOOL WINAPI ctrl_handler(DWORD ctrlType) {
     if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_BREAK_EVENT) {
@@ -2284,8 +2503,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_HEAL_DWM_NOW: {
-                    uint32_t dwmPid = g_tray->engine->last_summary().dwmPid;
-                    g_tray->engine->restart_dwm_cleanly(dwmPid);
+                    g_tray->engine->restart_dwm_cleanly();
                     break;
                 }
                 case ID_MENU_CHECK_UPDATE: {
@@ -2331,8 +2549,8 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
     if (msg == WM_ENDSESSION && wParam && g_tray) {
         // Windows may terminate the process before the message loop resumes.
-        g_tray->engine->set_paused(true);
         SetEvent(g_tray->shutdownRequest);
+        g_tray->engine->set_paused(true);
         return 0;
     }
     if (msg == WM_DESTROY) {
@@ -2365,7 +2583,6 @@ enum class OneShot { None, Install, Uninstall, Heal };
 constexpr DWORD INSTALL_COPY_FAILED = 5;
 constexpr DWORD TASK_REGISTRATION_FAILED = 6;
 constexpr DWORD INSTALLED_START_FAILED = 7;
-constexpr DWORD DWM_NOT_FOUND = 8;
 
 struct ChildExit {
     std::optional<DWORD> code;
@@ -2427,7 +2644,7 @@ static int report_one_shot(OneShot command, DWORD status) {
             std::cerr << "The logon task was registered, but launch could not be confirmed. "
                          "Try starting the WinCompositorGuard task in Task Scheduler.\n";
             break;
-        case DWM_NOT_FOUND:
+        case static_cast<DWORD>(DwmRestart::NotFound):
             std::cerr << "Could not find a running Desktop Window Manager. Retry from an interactive Windows session.\n";
             break;
         default:
@@ -2568,22 +2785,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     enable_privilege(L"SeIncreaseBasePriorityPrivilege");
 
     CpuTopology topo = detect_cpu_topology(cfg.preferECore);
-    NtScanner scanner;
-    StabilityEngine engine(cfg, topo, elevated);
+    StabilityEngine engine(cfg, topo, elevated, daemon ? daemon->request() : nullptr);
 
     if (command == OneShot::Heal) {
-        auto snap = scanner.snapshot();
-        DWORD status = DWM_NOT_FOUND;
-        for (const auto& [pid, p] : snap) {
-            if (p.lowerName == L"dwm.exe") {
-                status = engine.restart_dwm_cleanly(pid) ? 0 : 1;
-                break;
-            }
-        }
+        const auto status = engine.restart_dwm_cleanly();
         healGate.reset();
-        return report_one_shot(command, status);
+        return report_one_shot(command, static_cast<DWORD>(status));
     }
 
+    NtScanner scanner;
     // Console monitor mode (--monitor or --once)
     if (cfg.monitorOnly) {
         attach_or_alloc_console(!onceMode);
@@ -2599,7 +2809,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
             double curTime = qpc_now_ms();
             double dtSec = (curTime - prevTime) / 1000.0;
             auto comp = compMon.snapshot();
-            auto sum = engine.step(prevSnap, curSnap, dtSec, comp);
+            auto sum = engine.step(prevSnap, curSnap, dtSec);
             print_dashboard(cfg, topo, elevated, dbgPriv, comp, sum, engine, /*clearScreen=*/!onceMode);
             prevSnap = std::move(curSnap);
             prevTime = curTime;
@@ -2615,7 +2825,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
     CompositorMonitor compMon;
-    compMon.start(/*lowOverhead=*/true);
+    compMon.start(/*lowOverhead=*/true, cfg.autoHealDwm ? &engine : nullptr);
 
     // Background enforcement worker thread
     std::thread guardThread([&]() {
@@ -2625,8 +2835,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
             auto curSnap = scanner.snapshot();
             double curTime = qpc_now_ms();
             double dtSec = (curTime - prevTime) / 1000.0;
-            auto comp = compMon.snapshot();
-            engine.step(prevSnap, curSnap, dtSec, comp);
+            engine.step(prevSnap, curSnap, dtSec);
             prevSnap = std::move(curSnap);
             prevTime = curTime;
         }
@@ -2691,6 +2900,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         }
         // Consume this request before attempting restoration so a later
         // maintenance request can still wake us if restoration fails.
+        g_stop.store(true);
         ResetEvent(request);
         if (engine.set_paused(true)) break;
     }

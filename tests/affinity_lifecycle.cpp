@@ -1,4 +1,5 @@
 // Exercise the real engine and handoff helpers without starting the daemon or installer.
+#define WCG_AFFINITY_LIFECYCLE_TEST
 #include "../src/main.cpp"
 #include <stdexcept>
 
@@ -91,9 +92,11 @@ ProcSample sample_for(uint32_t pid) {
 void test_affinity(const TestMasks& masks) {
     Child workload(L"idle");
     auto cfg = test_config();
-    StabilityEngine engine(cfg, masks.topology(), true);
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(static_cast<bool>(shutdown), "create disposable shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
     Samples samples{{workload.pid, sample_for(workload.pid)}};
-    auto step = [&] { engine.step(samples, samples, 1.0, {}); };
+    auto step = [&] { engine.step(samples, samples, 1.0); };
 
     for (auto unchanged : {masks.oneWorkloadCpu, masks.workload(), masks.reserved}) {
         set_mask(workload, unchanged);
@@ -111,21 +114,39 @@ void test_affinity(const TestMasks& masks) {
     --samples.at(workload.pid).creationTime;
 
     // The restart targets our second disposable child, using the same restart entry point as the tray.
-    Child compositor(L"idle");
-    auto compositorSample = sample_for(compositor.pid);
-    compositorSample.lowerName = L"dwm.exe";
-    samples.emplace(compositor.pid, std::move(compositorSample));
-    set_mask(compositor, masks.baseline());
-    step();
-    check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "workload restriction widened");
-    check(read_mask(compositor.handle()) == masks.reserved, "compositor lane was not applied");
-    check(engine.restart_dwm_cleanly(compositor.pid), "restart disposable compositor stand-in");
-    check(WaitForSingleObject(compositor.handle(), waitMs) == WAIT_OBJECT_0, "stand-in exited");
-    engine.step(samples, {}, 1.0, {});
+    ProcessSamples dwmSamples;
+    engine.use_dwm_test_snapshot(dwmSamples);
+    {
+        Child compositor(L"idle");
+        auto compositorSample = sample_for(compositor.pid);
+        compositorSample.lowerName = L"dwm.exe";
+        samples.emplace(compositor.pid, compositorSample);
+        check(engine.restart_dwm_cleanly() == DwmRestart::NotFound, "missing local compositor did not report not-found");
+        auto& candidate = dwmSamples.emplace(compositor.pid, std::move(compositorSample)).first->second;
+        set_mask(compositor, masks.baseline());
+        step();
+        check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "workload restriction widened");
+        check(read_mask(compositor.handle()) == masks.reserved, "compositor lane was not applied");
+        if (candidate.sessionId != 0) {
+            ++candidate.creationTime;
+            check(engine.restart_dwm_cleanly() == DwmRestart::Failed, "identity mismatch was not reported as a failure");
+            --candidate.creationTime;
+            check(SetEvent(shutdown.get()), "signal shutdown before requesting recovery");
+            check(engine.restart_dwm_cleanly() == DwmRestart::Failed, "recovery ignored pending shutdown");
+            check(WaitForSingleObject(compositor.handle(), 0) == WAIT_TIMEOUT, "shutdown let recovery terminate the stand-in");
+            check(ResetEvent(shutdown.get()), "reset disposable shutdown event");
+            check(engine.restart_dwm_cleanly() == DwmRestart::Restarted, "restart disposable compositor stand-in");
+            check(WaitForSingleObject(compositor.handle(), waitMs) == WAIT_OBJECT_0, "stand-in exited");
+        } else {
+            check(engine.restart_dwm_cleanly() == DwmRestart::NotFound, "session 0 was eligible for recovery");
+            std::cout << "Compositor restart requires an interactive session. Checking ownership after stand-in exit.\n";
+        }
+        samples.erase(compositor.pid);
+    }
+    engine.step(samples, {}, 1.0);
     check(engine.total_affinity_isolated() == 1, "restart or incomplete scan discarded live ownership");
     check(engine.set_paused(true), "restore after restart and incomplete scan");
     check(read_mask(workload.handle()) == masks.baseline(), "original restricted mask was not restored");
-    samples.erase(compositor.pid);
     step();
     check(read_mask(workload.handle()) == masks.baseline(), "worker changed affinity while paused");
 
@@ -177,7 +198,7 @@ int run_peer(const std::string& mode, const std::wstring& prefix, uint32_t workl
     StabilityEngine engine(cfg, topo, false);
     if (mode == "cooperative" || mode == "crash") {
         Samples samples{{workloadPid, sample_for(workloadPid)}};
-        engine.step(samples, samples, 1.0, {});
+        engine.step(samples, samples, 1.0);
         check(engine.total_affinity_isolated() == 1, "stand-in applied workload affinity");
     }
     check(SetEvent(ready.get()), "publish peer readiness");
