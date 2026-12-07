@@ -16,7 +16,6 @@ target_link_libraries(WinCompositorGuard PRIVATE
     user32
     ole32
     winhttp
-    bcrypt
 )
 
 if (MINGW)

@@ -60,7 +60,7 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
   <img src="docs/architecture.svg" alt="WinCompositorGuard runtime CPU core lane partitioning and WDDM GPU priority architecture" width="880">
 </p>
 
-1. **Topology-aware physical core isolation.** On startup, `GetLogicalProcessorInformationEx(RelationProcessorCore)` maps physical cores and their `EfficiencyClass`. On Intel hybrid CPUs (12th Gen / Core Ultra), it selects the last P-core so `dwm.exe` is never placed on an E-core. On AMD Ryzen, it selects the last physical core of the primary CCD (`Core 7`, mask `0xC000`, CPUs 14-15 on an 8-core 7800X3D). On CPUs with fewer than 4 physical cores, core isolation turns itself off automatically.
+1. **Topology-aware physical core isolation.** On startup, `GetLogicalProcessorInformationEx(RelationProcessorCore)` maps physical cores and their `EfficiencyClass`. On Intel hybrid CPUs (12th Gen / Core Ultra), it selects the last P-core by default so 240Hz+ composition stays off shared E-core clusters; set `prefer_e_core = 1` in `config.ini` if you prefer an isolated E-core instead (useful on 6P+8E CPUs or 60-144 Hz displays). On AMD Ryzen, it selects the last physical core of the primary CCD (`Core 7`, mask `0xC000`, CPUs 14-15 on an 8-core 7800X3D). On CPUs with fewer than 4 physical cores, core isolation turns itself off automatically.
 2. **Dynamic workload classification.** Rather than relying on a hardcoded game list, a 1 Hz `NtQuerySystemInformation(5)` delta pass detects any non-OS process using `>= 12%` of a core or `>= 512 MB` private memory and confines it to `Cores 0..N-2` via `SetProcessAffinityMask`. Heavy games, browsers, capture tools, and AI runtimes stay off the compositor core automatically.
 3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/GPU apps (Python/CUDA, Ollama, FFmpeg, virtual cameras, sensor tools) to `BELOW_NORMAL (1)`.
 4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority >= 15` for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core.
@@ -83,9 +83,9 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 2. Double-click it (accept the UAC prompt once). A 2x2 core-grid icon appears in the system tray (check the `^` overflow tray on Windows 11); the bottom-right core shows live compositor state (green = healthy, amber = degraded, red = stalled, gray = paused).
 3. Right-click the tray icon and check **Start with Windows** so it launches silently on every boot without prompting again.
 
-### Automatic updates
+### Updates
 
-By default (`auto_update = 1`), `WinCompositorGuard.exe` checks GitHub Releases over HTTPS (`winhttp.dll`) 25 seconds after startup and every 6 hours afterward. When a newer tag is published, it downloads the release binary, verifies its SHA-256 hash against `SHA256SUMS.txt` using Windows CNG (`bcrypt.dll`), atomically replaces itself, and restarts cleanly in the tray. You can trigger a manual check from the tray menu or set `auto_update = 0` in `config.ini`.
+`WinCompositorGuard.exe` makes **zero background network requests** and has **no silent self-updater**. An elevated binary should never download and execute remote code on its own. Clicking **Check for Updates** in the tray menu performs a single read-only check against GitHub Releases and offers to open the release page in your browser. To update, either download a new release manually, re-run `install.ps1`, or build from source.
 
 ### CLI flags
 
@@ -106,8 +106,8 @@ On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorG
 
 ```ini
 isolate_interactive_core = 1
+prefer_e_core = 0
 auto_heal_dwm = 1
-auto_update = 1
 neutralize_runaway_prio15 = 1
 enforce_gpu_priorities = 1
 protect_shell_and_hooks = 1

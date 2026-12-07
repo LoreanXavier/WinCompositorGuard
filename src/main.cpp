@@ -15,7 +15,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <winhttp.h>
-#include <bcrypt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -52,8 +51,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.0";
-inline constexpr const char*    APP_VERSION_A    = "1.0.0";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.1";
+inline constexpr const char*    APP_VERSION_A    = "1.0.1";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -288,14 +287,16 @@ static int run_hidden_command(const std::wstring& cmdLine) {
 struct CpuTopology {
     int physicalCores = 0;
     int perfCores = 0;
+    int effCores = 0;
     int logicalProcessors = 0;
     bool isHybrid = false;
+    bool usingECore = false;
     DWORD_PTR fullMask = 0;
-    DWORD_PTR interactiveLaneMask = 0; // Reserved physical P-core for DWM + input
+    DWORD_PTR interactiveLaneMask = 0; // Reserved physical core for DWM + input
     DWORD_PTR workloadLaneMask = 0;    // Remaining cores for games/apps/compilers
 };
 
-static CpuTopology detect_cpu_topology() {
+static CpuTopology detect_cpu_topology(bool preferECore) {
     CpuTopology topo{};
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -333,23 +334,30 @@ static CpuTopology detect_cpu_topology() {
         }
 
         std::vector<DWORD_PTR> perfMasks;
+        std::vector<DWORD_PTR> effMasks;
         for (const auto& c : cores) {
             if (!topo.isHybrid || c.effClass == maxEff) {
                 perfMasks.push_back(c.mask);
+            } else if (c.effClass == minEff) {
+                effMasks.push_back(c.mask);
             }
         }
         topo.perfCores = (int)perfMasks.size();
+        topo.effCores = (int)effMasks.size();
 
         if (topo.physicalCores >= 4 && !perfMasks.empty()) {
-            // Pick the last P-core (on Intel hybrid, avoids E-cores; on AMD single/dual-CCD,
-            // picks the last physical core so Core 0 stays free for system DPCs/ISRs).
-            // On dual-CCD Ryzen (12/16 cores), pick the last core of the first 8-core CCD (index 7)
-            // so DWM stays on the primary low-latency CCD / V-Cache CCD.
-            size_t chosenIdx = perfMasks.size() - 1;
-            if (!topo.isHybrid && perfMasks.size() >= 12) {
-                chosenIdx = (perfMasks.size() / 2) - 1;
+            if (topo.isHybrid && preferECore && !effMasks.empty()) {
+                // Opt-in for Intel hybrid CPUs (e.g. 6P+8E or 60-144Hz) so games keep all P-cores
+                topo.interactiveLaneMask = effMasks.back();
+                topo.usingECore = true;
+            } else {
+                // Default: last P-core (or last core of CCD0 on dual-CCD Ryzen)
+                size_t chosenIdx = perfMasks.size() - 1;
+                if (!topo.isHybrid && perfMasks.size() >= 12) {
+                    chosenIdx = (perfMasks.size() / 2) - 1;
+                }
+                topo.interactiveLaneMask = perfMasks[chosenIdx];
             }
-            topo.interactiveLaneMask = perfMasks[chosenIdx];
             topo.workloadLaneMask = topo.fullMask & ~topo.interactiveLaneMask;
         } else {
             topo.interactiveLaneMask = topo.fullMask;
@@ -376,8 +384,8 @@ struct GuardConfig {
     bool monitorOnly = false;
     bool paused = false;
     bool autoHealDwm = true;
-    bool autoUpdate = true;
     bool isolateInteractiveCore = true;
+    bool preferECore = false;
     bool neutralizeRunawayPrio15 = true;
     bool enforceGpuPriorities = true;
     bool protectShellAndHooks = true;
@@ -454,8 +462,8 @@ static void write_default_config_if_missing(const std::wstring& path) {
     f << "# WinCompositorGuard configuration\n"
       << "# Restart WinCompositorGuard or toggle from the tray menu after editing.\n\n"
       << "isolate_interactive_core = 1\n"
+      << "prefer_e_core = 0\n"
       << "auto_heal_dwm = 1\n"
-      << "auto_update = 1\n"
       << "neutralize_runaway_prio15 = 1\n"
       << "enforce_gpu_priorities = 1\n"
       << "protect_shell_and_hooks = 1\n"
@@ -487,8 +495,8 @@ static void load_config_file(GuardConfig& cfg) {
         auto asBool = [&]() { return val == L"1" || to_lower(val) == L"true"; };
         try {
             if (key == L"isolate_interactive_core") cfg.isolateInteractiveCore = asBool();
+            else if (key == L"prefer_e_core") cfg.preferECore = asBool();
             else if (key == L"auto_heal_dwm") cfg.autoHealDwm = asBool();
-            else if (key == L"auto_update") cfg.autoUpdate = asBool();
             else if (key == L"neutralize_runaway_prio15") cfg.neutralizeRunawayPrio15 = asBool();
             else if (key == L"enforce_gpu_priorities") cfg.enforceGpuPriorities = asBool();
             else if (key == L"protect_shell_and_hooks") cfg.protectShellAndHooks = asBool();
@@ -1305,10 +1313,11 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Built-in Self-Updater (WinHTTP + Windows CNG SHA-256 verification)
+// Manual Read-Only Version Check (zero background network traffic, never
+// downloads or executes remote binaries)
 // ---------------------------------------------------------------------------
 
-static bool http_get_to_buffer_or_file(const std::wstring& url, std::string* outStr, const std::wstring* outFilePath) {
+static bool http_get_text(const std::wstring& url, std::string& outStr) {
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
@@ -1319,7 +1328,7 @@ static bool http_get_to_buffer_or_file(const std::wstring& url, std::string* out
     uc.dwUrlPathLength = 2048;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard-Updater/1.0",
+    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.0",
                                   WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) return false;
@@ -1333,7 +1342,7 @@ static bool http_get_to_buffer_or_file(const std::wstring& url, std::string* out
         if (hReq) {
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-            DWORD timeout = 15000;
+            DWORD timeout = 10000;
             WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
             WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
 
@@ -1344,27 +1353,17 @@ static bool http_get_to_buffer_or_file(const std::wstring& url, std::string* out
                 WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
                 if (status == 200) {
-                    HANDLE hFile = INVALID_HANDLE_VALUE;
-                    if (outFilePath) {
-                        hFile = CreateFileW(outFilePath->c_str(), GENERIC_WRITE, 0, nullptr,
-                                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    }
-                    bool writeOk = (!outFilePath || hFile != INVALID_HANDLE_VALUE);
-                    std::vector<char> chunk(16384);
-                    while (writeOk) {
+                    std::vector<char> chunk(8192);
+                    while (true) {
                         DWORD avail = 0;
                         if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
                         DWORD toRead = std::min<DWORD>(avail, (DWORD)chunk.size());
                         DWORD read = 0;
                         if (!WinHttpReadData(hReq, chunk.data(), toRead, &read) || read == 0) break;
-                        if (outStr) outStr->append(chunk.data(), read);
-                        if (hFile != INVALID_HANDLE_VALUE) {
-                            DWORD wr = 0;
-                            if (!WriteFile(hFile, chunk.data(), read, &wr, nullptr) || wr != read) writeOk = false;
-                        }
+                        outStr.append(chunk.data(), read);
+                        if (outStr.size() > 512 * 1024) break;
                     }
-                    if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
-                    ok = writeOk;
+                    ok = !outStr.empty();
                 }
             }
             WinHttpCloseHandle(hReq);
@@ -1373,39 +1372,6 @@ static bool http_get_to_buffer_or_file(const std::wstring& url, std::string* out
     }
     WinHttpCloseHandle(hSess);
     return ok;
-}
-
-static std::string compute_file_sha256_hex(const std::wstring& filePath) {
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return {};
-
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    std::string hex;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
-        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
-            std::vector<uint8_t> buf(65536);
-            DWORD rd = 0;
-            bool ok = true;
-            while (ReadFile(hFile, buf.data(), (DWORD)buf.size(), &rd, nullptr) && rd > 0) {
-                if (BCryptHashData(hHash, buf.data(), rd, 0) != 0) { ok = false; break; }
-            }
-            uint8_t digest[32]{};
-            if (ok && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
-                static const char* lut = "0123456789abcdef";
-                hex.reserve(64);
-                for (uint8_t b : digest) {
-                    hex.push_back(lut[(b >> 4) & 0xF]);
-                    hex.push_back(lut[b & 0xF]);
-                }
-            }
-            BCryptDestroyHash(hHash);
-        }
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-    }
-    CloseHandle(hFile);
-    return hex;
 }
 
 static bool parse_semver(const std::string& s, int& maj, int& min, int& pat) {
@@ -1439,75 +1405,15 @@ static std::string extract_json_string(const std::string& json, const std::strin
     return (end < json.size()) ? json.substr(p + 1, end - (p + 1)) : std::string{};
 }
 
-static std::string find_asset_url(const std::string& json, const std::string& assetName) {
-    std::string needle = "\"name\":\"" + assetName + "\"";
-    size_t p = json.find(needle);
-    if (p == std::string::npos) {
-        needle = "\"name\": \"" + assetName + "\"";
-        p = json.find(needle);
-    }
-    if (p == std::string::npos) return {};
-    return extract_json_string(json, "browser_download_url", p);
-}
+enum class CheckResult { UpToDate, UpdateAvailable, Failed };
 
-enum class UpdateResult { UpToDate, UpdatedRestarting, Failed };
-
-static UpdateResult check_and_apply_self_update(std::string* outNewTag = nullptr) {
+static CheckResult check_latest_release_tag(std::string& outTag) {
     std::string apiJson;
     std::wstring apiUrl = std::wstring(L"https://api.github.com/repos/") + GITHUB_REPO_W + L"/releases/latest";
-    if (!http_get_to_buffer_or_file(apiUrl, &apiJson, nullptr)) return UpdateResult::Failed;
-
-    std::string tag = extract_json_string(apiJson, "tag_name");
-    if (tag.empty()) return UpdateResult::Failed;
-    if (outNewTag) *outNewTag = tag;
-    if (!is_newer_version(tag, APP_VERSION_A)) return UpdateResult::UpToDate;
-
-    std::string exeUrl = find_asset_url(apiJson, "WinCompositorGuard.exe");
-    std::string sumUrl = find_asset_url(apiJson, "SHA256SUMS.txt");
-    if (exeUrl.empty() || sumUrl.empty()) return UpdateResult::Failed;
-
-    std::string sumsText;
-    if (!http_get_to_buffer_or_file(utf8_to_wide(sumUrl), &sumsText, nullptr)) return UpdateResult::Failed;
-
-    // Parse expected 64-hex SHA256 for WinCompositorGuard.exe
-    std::string expectedHash;
-    std::istringstream iss(sumsText);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (line.find("WinCompositorGuard.exe") != std::string::npos && line.size() >= 64) {
-            expectedHash = line.substr(0, 64);
-            for (char& ch : expectedHash) ch = (char)std::tolower((unsigned char)ch);
-            break;
-        }
-    }
-    if (expectedHash.size() != 64) return UpdateResult::Failed;
-
-    std::wstring selfExe = get_self_exe_path();
-    std::wstring tmpExe = selfExe + L".update";
-    if (!http_get_to_buffer_or_file(utf8_to_wide(exeUrl), nullptr, &tmpExe)) {
-        DeleteFileW(tmpExe.c_str());
-        return UpdateResult::Failed;
-    }
-
-    std::string actualHash = compute_file_sha256_hex(tmpExe);
-    if (actualHash != expectedHash) {
-        DeleteFileW(tmpExe.c_str());
-        return UpdateResult::Failed;
-    }
-
-    // Atomic Windows self-replacement (renaming a running exe is supported by NTFS)
-    std::wstring oldExe = selfExe + L".old";
-    DeleteFileW(oldExe.c_str());
-    if (!MoveFileExW(selfExe.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmpExe.c_str());
-        return UpdateResult::Failed;
-    }
-    if (!MoveFileExW(tmpExe.c_str(), selfExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        MoveFileExW(oldExe.c_str(), selfExe.c_str(), MOVEFILE_REPLACE_EXISTING);
-        DeleteFileW(tmpExe.c_str());
-        return UpdateResult::Failed;
-    }
-    return UpdateResult::UpdatedRestarting;
+    if (!http_get_text(apiUrl, apiJson)) return CheckResult::Failed;
+    outTag = extract_json_string(apiJson, "tag_name");
+    if (outTag.empty()) return CheckResult::Failed;
+    return is_newer_version(outTag, APP_VERSION_A) ? CheckResult::UpdateAvailable : CheckResult::UpToDate;
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,8 +1552,10 @@ static void print_dashboard(
               << "  |  " << (elevated ? "ADMIN (SeDebug=" : "NON-ADMIN (SeDebug=")
               << (dbgPriv ? "ON)" : "OFF)") << "\n";
     std::cout << "==============================================================================\n";
-    std::cout << "  CPU Topology : " << topo.physicalCores << "P (" << topo.perfCores << " perf) / "
-              << topo.logicalProcessors << "L" << (topo.isHybrid ? " [HYBRID]" : "")
+    std::cout << "  CPU Topology : " << topo.physicalCores << "P (" << topo.perfCores << " perf"
+              << (topo.isHybrid ? (", " + std::to_string(topo.effCores) + " eff") : "") << ") / "
+              << topo.logicalProcessors << "L"
+              << (topo.isHybrid ? (topo.usingECore ? " [HYBRID: E-core]" : " [HYBRID: P-core]") : "")
               << "  |  DWM Core: 0x" << std::hex << topo.interactiveLaneMask
               << "  |  Workload: 0x" << topo.workloadLaneMask << std::dec << "\n";
     std::cout << "  System Load  : " << std::fixed << std::setprecision(1) << sum.totalCpuPct
@@ -1711,7 +1619,6 @@ struct TrayContext {
 
 static TrayContext* g_tray = nullptr;
 static UINT g_wmTaskbarCreated = 0;
-static std::atomic<bool> g_restartAfterUpdate{false};
 
 static bool register_tray_icon_with_retry() {
     if (!g_tray || !g_tray->hwnd) return false;
@@ -1813,16 +1720,20 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 case ID_MENU_CHECK_UPDATE: {
                     std::string tag;
-                    auto res = check_and_apply_self_update(&tag);
-                    if (res == UpdateResult::UpdatedRestarting) {
-                        g_restartAfterUpdate.store(true);
-                        g_stop.store(true);
-                        PostQuitMessage(0);
-                    } else if (res == UpdateResult::UpToDate) {
+                    auto res = check_latest_release_tag(tag);
+                    if (res == CheckResult::UpdateAvailable) {
+                        std::wstring msgText = L"A newer version (" + utf8_to_wide(tag) +
+                            L") is available (installed: v" + std::wstring(APP_VERSION_W) +
+                            L").\n\nOpen the GitHub Releases page in your browser?";
+                        if (MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                            std::wstring url = L"https://github.com/" + std::wstring(GITHUB_REPO_W) + L"/releases/latest";
+                            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        }
+                    } else if (res == CheckResult::UpToDate) {
                         std::wstring msgText = L"Already on the latest version (v" + std::wstring(APP_VERSION_W) + L").";
                         MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_OK | MB_ICONINFORMATION);
                     } else {
-                        MessageBoxW(nullptr, L"Could not check for updates right now.", APP_NAME, MB_OK | MB_ICONWARNING);
+                        MessageBoxW(nullptr, L"Could not reach GitHub API right now.", APP_NAME, MB_OK | MB_ICONWARNING);
                     }
                     break;
                 }
@@ -1969,7 +1880,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     bool dbgPriv = enable_privilege(L"SeDebugPrivilege");
     enable_privilege(L"SeIncreaseBasePriorityPrivilege");
 
-    CpuTopology topo = detect_cpu_topology();
+    CpuTopology topo = detect_cpu_topology(cfg.preferECore);
     NtScanner scanner;
     StabilityEngine engine(cfg, topo, elevated);
 
@@ -2038,25 +1949,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
     });
 
-    // Background auto-updater thread (checks 25s after boot, then every 6 hours)
-    std::thread updaterThread([&]() {
-        auto sleepInterruptible = [](int totalSec) {
-            for (int i = 0; i < totalSec && !g_stop.load(); ++i) Sleep(1000);
-        };
-        sleepInterruptible(25);
-        while (!g_stop.load()) {
-            if (cfg.autoUpdate && !cfg.monitorOnly) {
-                if (check_and_apply_self_update() == UpdateResult::UpdatedRestarting) {
-                    g_restartAfterUpdate.store(true);
-                    g_stop.store(true);
-                    if (g_tray && g_tray->hwnd) PostMessageW(g_tray->hwnd, WM_CLOSE, 0, 0);
-                    break;
-                }
-            }
-            sleepInterruptible(6 * 3600);
-        }
-    });
-
     if (silentMode) {
         while (!g_stop.load()) Sleep(500);
     } else {
@@ -2113,15 +2005,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     g_stop.store(true);
     if (guardThread.joinable()) guardThread.join();
-    if (updaterThread.joinable()) updaterThread.join();
     compMon.stop();
-    bool relaunch = g_restartAfterUpdate.load();
-    if (!relaunch) {
-        engine.reset_all_affinities_on_exit();
-    }
+    engine.reset_all_affinities_on_exit();
     if (hMutex) CloseHandle(hMutex);
-    if (relaunch) {
-        launch_detached(get_self_exe_path(), silentMode ? L"--silent" : L"--tray");
-    }
     return 0;
 }
