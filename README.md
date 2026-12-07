@@ -1,0 +1,156 @@
+<div align="center">
+
+# WinCompositorGuard
+
+**A standalone Windows 10/11 daemon that stops mouse stutter, sluggish typing, and slow Alt-Tab under heavy CPU and GPU load.**
+
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)
+![Language](https://img.shields.io/badge/C%2B%2B20-Win32%20%2F%20NT%20%2F%20WDDM-2b2b2b?style=for-the-badge&logo=cplusplus&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-0-2ea043?style=for-the-badge)
+![License](https://img.shields.io/badge/license-MIT-2b2b2b?style=for-the-badge)
+
+**[Why Windows stalls](#why-windows-stalls-under-load) · [Measured results](#measured-results) · [How it works](#how-it-works) · [Install](#install) · [Configuration](#configuration) · [Safety and limits](#safety-and-limits) · [Building](#building-from-source) · [AI Disclosure](#ai-disclosure)**
+
+</div>
+
+<p align="center">
+  <img src="docs/benchmark.svg" alt="Measured DwmFlush refresh rate, frame spikes, and dwm.exe CPU saturation before and after running WinCompositorGuard" width="880">
+</p>
+
+## What it does
+
+Under mixed load (a DX12 game, screen capture or streaming, a background build, CUDA/AI inference, or a sensor monitor), Windows can drop desktop composition, cursor motion, typing animations, and Alt-Tab down to 2-15 FPS even when the GPU still has headroom. Registry tweaks and Windows Settings do not fix it because the bottleneck sits in runtime thread scheduling, WDDM GPU queue priority, and Desktop Window Manager (`dwm.exe`) saturation.
+
+`WinCompositorGuard.exe` is a single native C++20 binary (~1.2 MB, static build, zero external DLLs, no Windhawk, no kernel driver, no DLL injection). It runs in the system tray or headless in the background, keeps a dedicated physical performance core clear for `dwm.exe` and input handling, raises `dwm.exe` to WDDM `REALTIME` GPU scheduling, demotes runaway `Priority >= 15` threads that spin on a core, protects shell and global input hook processes from being pushed to `Idle`, and can reset a leaked `dwm.exe` cleanly if it collapses.
+
+## Why Windows stalls under load
+
+When we profiled a Ryzen 7 7800X3D + RTX 3090 system (2560x1440 at 240 Hz) experiencing 2-3 FPS mouse stutter, delayed keystrokes, and frozen Alt-Tab under load, three simultaneous timings separated the real cause from guesswork:
+
+| Probe | Measured Value (Before) | Meaning |
+| --- | --- | --- |
+| `IDXGIOutput::WaitForVBlank()` | `4.20 ms` (`238.2 Hz`) | Physical scanout and display VBlank were fine. |
+| `D3D11_QUERY_EVENT` GPU fence | `0.46 ms` median (`2.75 ms` max) | The GPU command processor was responsive. |
+| `DwmFlush()` | `14.74 ms` avg (`67.8 Hz`, `30.36 ms` max) | DWM could not finish a desktop frame inside a 4.16 ms VBlank window. |
+
+Reading live kernel thread counters through `NtQuerySystemInformation(SystemProcessInformation)` exposed four overlapping failures that standard Windows settings cannot address:
+
+1. **No hardware Multi-Plane Overlays (`IDXGIOutput2::SupportsOverlays = False`).** On Ampere GPUs running 1440p at 240 Hz with DSC, MPO hardware planes are disabled in hardware. Every window, overlay, Alt-Tab preview, and software cursor fallback passes through `dwm.exe`'s single main composition thread (`CPartitionVerticalBlankScheduler`).
+2. **DWM main thread saturation and multi-day leak.** After 5 days of uptime alongside Windows Graphics Capture (WGC) and `WDA_EXCLUDEFROMCAPTURE` windows, `dwm.exe`'s Priority 16 render thread was pinned at `93-100.8%` of a full 7800X3D core (`495 MB` private bytes, `80,103 MB` reported dedicated GPU memory counter).
+3. **Runaway `Priority >= 15` background threads.** A sensor utility (`HWiNFO64.exe`, `TID 9700`) had a stuck `Priority 15` (TimeCritical) thread burning `100.0%` of a second physical core for 16+ hours. Because `Priority 15` outranks normal apps and input hooks, it starved the rest of the desktop whenever CPU utilization hit 100%.
+4. **Priority inversion on global input hooks and shell hosts.** Any app using `SetWindowsHookExW(WH_KEYBOARD_LL)` or `WH_MOUSE_LL` (push-to-talk clients, hotkey managers, mouse tools) receives every keystroke and mouse packet synchronously from `win32kbase.sys` on a `Priority 8` thread. When `Priority 15/16/26` threads saturate all cores (made worse by `SystemResponsiveness = 0` in MMCSS and third-party RAM optimizers demoting `sihost.exe` to `Idle (4)`), the hook thread misses its wake-up window and input stalls up to `LowLevelHooksTimeout` (`300 ms`, ~3.3 FPS).
+
+## Measured results
+
+Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, MPO disabled) under simultaneous DX12 game + WGC NVENC screen share + local Whisper CUDA + background Cargo build:
+
+| Metric | Default Windows | With WinCompositorGuard | Change |
+| --- | --- | --- | --- |
+| `DwmFlush()` average | `14.74 ms` (`67.8 Hz`) | `4.19 ms` (`238.8 Hz`) | `3.52x` faster |
+| `DwmFlush()` p95 / max | `25.16 ms` / `30.36 ms` | `5.40 ms` / `8.70 ms` | `3.49x` lower peak stall |
+| `dwm.exe` hot compositor thread | `100.8%` of 1 core | `18.3%` of 1 core | `5.5x` lower CPU |
+| `dwm.exe` private bytes | `495 MB` (leaked) | `153 MB` (post-heal) | `-69%` |
+| Runaway `Priority 15` thread (`HWiNFO64`) | `100.0%` @ Prio 15 | Demoted to `BELOW_NORMAL` | Core reclaimed |
+| `sihost.exe` base priority | `4` (`Idle`) | `8` (`Normal`) | Restored live |
+| Daemon own overhead | - | `~0.01%` CPU, `~8 MB` RAM | Background |
+
+## How it works
+
+<p align="center">
+  <img src="docs/architecture.svg" alt="WinCompositorGuard runtime CPU core lane partitioning and WDDM GPU priority architecture" width="880">
+</p>
+
+1. **Topology-aware physical core isolation.** On startup, `GetLogicalProcessorInformationEx(RelationProcessorCore)` maps physical cores and their `EfficiencyClass`. On Intel hybrid CPUs (12th Gen / Core Ultra), it selects the last P-core so `dwm.exe` is never placed on an E-core. On AMD Ryzen, it selects the last physical core of the primary CCD (`Core 7`, mask `0xC000`, CPUs 14-15 on an 8-core 7800X3D). On CPUs with fewer than 4 physical cores, core isolation turns itself off automatically.
+2. **Dynamic workload classification.** Rather than relying on a hardcoded game list, a 1 Hz `NtQuerySystemInformation(5)` delta pass detects any non-OS process using `>= 12%` of a core or `>= 512 MB` private memory and confines it to `Cores 0..N-2` via `SetProcessAffinityMask`. Heavy games, browsers, capture tools, and AI runtimes stay off the compositor core automatically.
+3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/GPU apps (Python/CUDA, Ollama, FFmpeg, virtual cameras, sensor tools) to `BELOW_NORMAL (1)`.
+4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority >= 15` for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core.
+5. **Shell and input-hook anti-demotion + compiler governor.** Prevents `sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ctfmon.exe`, and known global hotkey apps from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`rustc`, `clippy-driver`, `cargo`, `cl`, `lld`, `clang`, `msbuild`, `ninja`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
+6. **DWM collapse auto-heal.** A low-overhead background probe compares live `DwmFlush()` cadence against the monitor's refresh rate from `EnumDisplaySettingsW`. If `dwm.exe`'s hot thread stays above `88%` while composition drops below `35%` of native refresh for 12 seconds, the daemon restarts `dwm.exe` cleanly (Windows respawns a fresh compositor in ~300 ms without closing open apps) and reapplies `REALTIME` GPU priority and core affinity immediately.
+
+## Install
+
+### Option 1: One-line install (recommended)
+
+Run in PowerShell. This downloads the latest release binary into `%LOCALAPPDATA%\WinCompositorGuard`, checks its SHA256 hash, registers a zero-UAC interactive logon task, fixes `SystemResponsiveness` if it is set to `0`, and starts the tray daemon right away:
+
+```powershell
+irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
+```
+
+### Option 2: Manual download
+
+1. Download `WinCompositorGuard.exe` from [Releases](https://github.com/LoreanXavier/WinCompositorGuard/releases/latest).
+2. Double-click it (accept the UAC prompt once). A 2x2 core-grid icon appears in the system tray (check the `^` overflow tray on Windows 11); the bottom-right core shows live compositor state (green = healthy, amber = degraded, red = stalled, gray = paused).
+3. Right-click the tray icon and check **Start with Windows** so it launches silently on every boot without prompting again.
+
+### Automatic updates
+
+By default (`auto_update = 1`), `WinCompositorGuard.exe` checks GitHub Releases over HTTPS (`winhttp.dll`) 25 seconds after startup and every 6 hours afterward. When a newer tag is published, it downloads the release binary, verifies its SHA-256 hash against `SHA256SUMS.txt` using Windows CNG (`bcrypt.dll`), atomically replaces itself, and restarts cleanly in the tray. You can trigger a manual check from the tray menu or set `auto_update = 0` in `config.ini`.
+
+### CLI flags
+
+You can inspect live metrics or control the daemon from any terminal:
+
+```powershell
+WinCompositorGuard.exe --monitor      # Open live read-only console dashboard alongside the running daemon
+WinCompositorGuard.exe --once         # Print one live diagnostic snapshot and exit
+WinCompositorGuard.exe --install      # Install to %LOCALAPPDATA%, register logon task, fix MMCSS, start
+WinCompositorGuard.exe --uninstall    # Stop daemon and remove the Windows logon task
+WinCompositorGuard.exe --silent       # Run with no tray icon and no console window
+WinCompositorGuard.exe --heal-dwm     # Trigger one clean dwm.exe restart (~300 ms) and exit
+```
+
+## Configuration
+
+On first launch, `WinCompositorGuard.exe` creates `%LOCALAPPDATA%\WinCompositorGuard\config.ini` for optional overrides (all protections are enabled by default):
+
+```ini
+isolate_interactive_core = 1
+auto_heal_dwm = 1
+auto_update = 1
+neutralize_runaway_prio15 = 1
+enforce_gpu_priorities = 1
+protect_shell_and_hooks = 1
+throttle_compilers = 1
+auto_isolate_cpu_pct = 12
+auto_isolate_private_mb = 512
+runaway_thread_cpu_pct = 65
+excluded_processes =
+extra_low_gpu_processes =
+extra_hook_protected =
+```
+
+## Safety and limits
+
+- **No DLL injection, no hooks, no kernel drivers.** Everything runs in user mode using standard documented Win32/NT APIs (`SetProcessAffinityMask`, `SetThreadPriority`, `SetPriorityClass`, `SetProcessInformation`) plus `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`. It never reads or writes another process's memory.
+- **Anti-cheat compatibility.** Protected anti-cheat processes (EasyAntiCheat, Vanguard, BattlEye, Ricochet) return `ERROR_ACCESS_DENIED` to `OpenProcess(PROCESS_SET_INFORMATION)`. `WinCompositorGuard` caches denied PIDs on the first failure and skips them for the rest of their lifetime.
+- **Clean exit.** Pausing or exiting from the tray restores every modified process affinity mask back to the full system mask.
+- **What it cannot fix.** If a game runs inside a protected anti-cheat wrapper that blocks affinity changes, its CPU threads cannot be pulled off the last core; `dwm.exe` still gets `REALTIME` GPU priority, runaway `Priority 15` background threads are still demoted, and non-protected background apps (capture, browsers, compilers, AI) are still isolated.
+- **CPU trade-off.** Reserving 1 physical core removes 1 core from all-core synthetic benchmarks (for example, 7 of 8 cores on an 8-core CPU). Pause protection from the tray menu if you are running a Cinebench or Blender all-core render and want 100% throughput.
+
+## Building from source
+
+Requires Windows 10/11 x64 and either MinGW-w64 (`g++` with C++20) or Visual Studio 2022 Build Tools (`cl.exe` / CMake).
+
+```powershell
+git clone https://github.com/LoreanXavier/WinCompositorGuard.git
+cd WinCompositorGuard
+.\build.ps1 -Strip
+```
+
+Or with CMake:
+
+```powershell
+cmake -B build -A x64
+cmake --build build --config Release
+```
+
+The output is a single standalone binary at `build\WinCompositorGuard.exe`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## AI Disclosure
+
+AI coding tools were used in profiling the compositor bottleneck, writing the C++20 implementation, and drafting this documentation. My focus has been on diagnosing the stutter on real hardware, verifying every measurement before and after each change, testing the daemon under live gaming and multitasking load, and deciding the design trade-offs.
