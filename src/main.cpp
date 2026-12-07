@@ -1535,7 +1535,7 @@ public:
     void observe_dwm(const DwmCpu& cpu, const CompositorStats& comp, double startMs, double endMs) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || !cfg_.autoHealDwm ||
-            shutdown_pending() || startMs < observeDwmAfterMs_) {
+            shutdown_pending() || startMs <= observeDwmAfterMs_) {
             dwmStall_.reset();
             return;
         }

@@ -146,7 +146,13 @@ public:
         cpu = {{dwm_identity(snapshot.at(child.pid)), tid, filetime_ticks(created)}, 95.0};
     }
 
-    void observe(double startMs = qpc_now_ms()) {
+    void observe() {
+        const double previousTick = qpc_now_ms();
+        while (qpc_now_ms() == previousTick) SwitchToThread();
+        observe(qpc_now_ms());
+    }
+
+    void observe(double startMs) {
         // Timestamp non-overlapping probe windows in the same clock domain as the
         // engine. Each window exceeds the recovery threshold, independent of timer granularity.
         const double endMs = startMs + 20.0;
@@ -215,11 +221,12 @@ void test_observe_dwm() {
     }
     {
         AutoHealTest test;
-        const double beforePauseMs = qpc_now_ms() - 1.0;
-        check(test.engine.set_paused(true) && test.engine.set_paused(false), "pause and resume during a probe");
-        test.observe(beforePauseMs);
+        check(test.engine.set_paused(true), "pause before a probe starts");
+        const double pausedStartMs = qpc_now_ms();
+        check(test.engine.set_paused(false), "resume during the probe");
+        test.observe(pausedStartMs);
         test.observe();
-        test.expect_no_recovery("a probe started before pause contributed to auto-heal after resume");
+        test.expect_no_recovery("a probe started while paused contributed to auto-heal after resume");
         test.expect_restart();
     }
     {
@@ -237,6 +244,7 @@ void test_observe_dwm() {
     }
     {
         AutoHealTest test;
+        test.observe();
         test.cfg.monitorOnly = true;
         test.observe();
         test.observe();
@@ -248,6 +256,7 @@ void test_observe_dwm() {
     }
     {
         AutoHealTest test;
+        test.observe();
         check(SetEvent(test.shutdown.get()), "signal shutdown before auto-heal observations");
         test.observe();
         test.observe();
