@@ -48,6 +48,11 @@ if (BUILD_TESTING)
     add_test(NAME protected_install COMMAND protected_install_test)
     set_tests_properties(protected_install PROPERTIES TIMEOUT 30)
 
+    add_executable(profile_access_test tests/profile_access.cpp)
+    target_link_libraries(profile_access_test PRIVATE ${wcg_windows_libraries})
+    add_test(NAME profile_access COMMAND profile_access_test)
+    set_tests_properties(profile_access PROPERTIES TIMEOUT 30)
+
     find_program(WCG_PWSH pwsh)
     if (WCG_PWSH)
         add_test(NAME install_script COMMAND "${WCG_PWSH}" -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/install_script.ps1")

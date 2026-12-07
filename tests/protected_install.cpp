@@ -111,6 +111,86 @@ void file_fixtures() {
     check(read_bytes(sentinel) == "untouched", "unexpected write outside staging");
 }
 
+void image_replacement_retry() {
+    const Fixture fixture;
+    const auto staged = fixture.path / L"staged.tmp";
+    const auto image = fixture.path / L"installed.exe";
+    std::ofstream(image, std::ios::binary) << "old";
+    std::ofstream(staged, std::ios::binary) << "new";
+    int calls = 0;
+    DWORD waited = 0;
+    const auto wait = [&](DWORD ms) { waited += ms; };
+    const auto move = [&]() -> DWORD {
+        if (++calls == 1) return ERROR_ACCESS_DENIED;
+        if (calls == 2) return ERROR_SHARING_VIOLATION;
+        if (MoveFileExW(staged.c_str(), image.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return ERROR_SUCCESS;
+        }
+        return GetLastError();
+    };
+    check(install::publish_staged_image(staged.native(), move, wait) && calls == 3 && waited == 100,
+          "transient lock did not retry replacement");
+    check(!fs::exists(staged) && read_bytes(image) == "new", "retry did not publish staged bytes");
+
+    for (const DWORD error : {ERROR_USER_MAPPED_FILE, ERROR_INVALID_NAME}) {
+        std::ofstream(staged, std::ios::binary) << "discard";
+        calls = 0;
+        waited = 0;
+        check(!install::publish_staged_image(staged.native(), [&] { ++calls; return error; }, wait),
+              "failed move reported success");
+        const bool retryable = error == ERROR_USER_MAPPED_FILE;
+        check(calls == (retryable ? 11 : 1) && waited == (retryable ? 500 : 0),
+              "replacement retry did not bound or classify failure");
+        check(!fs::exists(staged) && read_bytes(image) == "new", "failed move changed the target or left staging");
+    }
+}
+
+void registration_rollback() {
+    const auto protectedDescriptor = install::task_security(L"S-1-5-21-1-2-3-1000");
+    const auto exercise = [&](HRESULT descriptorResult, const wchar_t* descriptor, bool canEnable,
+                              bool canDisable, bool canRemove, std::string_view expectedCalls,
+                              install::Result expected) {
+        std::string calls;
+        bool present = true;
+        bool enabled = false;
+        const auto result = install::finish_task_registration(
+            [&] {
+                calls += 'v';
+                return install::verify_task_security([&](BSTR* sddl) {
+                    *sddl = SysAllocString(descriptor);
+                    return descriptorResult;
+                });
+            },
+            [&] {
+                calls += 'e';
+                enabled = true; // Model an ambiguous failure response after a state change.
+                return canEnable;
+            },
+            [&] {
+                calls += 'd';
+                if (canDisable) enabled = false;
+            },
+            [&] {
+                calls += 'r';
+                if (canRemove) present = enabled = false;
+                return canRemove;
+            });
+        check(result == expected && calls == expectedCalls, "unexpected registration or rollback sequence");
+        check(present == (result != install::Result::RegistrationFailed), "incorrect task presence after rollback");
+        if (result != install::Result::Ready && (canDisable || canRemove || expectedCalls == "vdr")) {
+            check(!enabled, "failed registration left a task enabled");
+        }
+    };
+    using install::Result;
+    exercise(S_OK, protectedDescriptor.c_str(), true, true, true, "ve", Result::Ready);
+    exercise(E_ACCESSDENIED, protectedDescriptor.c_str(), true, true, true, "vdr", Result::RegistrationFailed);
+    exercise(S_OK, L"O:BUG:BAD:NO_ACCESS_CONTROL", true, true, true, "vdr", Result::RegistrationFailed);
+    exercise(S_OK, protectedDescriptor.c_str(), false, true, true, "vedr", Result::RegistrationFailed);
+    exercise(S_OK, protectedDescriptor.c_str(), false, false, true, "vedr", Result::RegistrationFailed);
+    exercise(S_OK, protectedDescriptor.c_str(), false, true, false, "vedr", Result::RegistrationCleanupFailed);
+    exercise(S_OK, protectedDescriptor.c_str(), false, false, false, "vedr", Result::RegistrationCleanupFailed);
+}
+
 struct FakeTasks {
     bool legacyEnabled = true;
     bool legacyPresent = true;
@@ -165,7 +245,7 @@ void upgrade_and_retry() {
         ++publications;
         tasks.currentPresent = true;
         tasks.currentEnabled = canPublish;
-        return canPublish;
+        return canPublish ? install::Result::Ready : install::Result::RegistrationFailed;
     };
     tasks.removeLegacy = false;
     check(install::replace_task(tasks, stage, publish) == install::Result::RegistrationFailed &&
@@ -190,6 +270,8 @@ int main() {
     try {
         permissions_and_definition();
         file_fixtures();
+        image_replacement_retry();
+        registration_rollback();
         upgrade_and_retry();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

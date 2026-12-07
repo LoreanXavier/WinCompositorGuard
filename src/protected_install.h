@@ -185,6 +185,22 @@ inline bool copy_bytes(HANDLE source, HANDLE destination) {
     }
 }
 
+template <class Move, class Wait>
+bool publish_staged_image(const std::wstring& staged, Move move, Wait wait) {
+    // The daemon can release its lifecycle mutex before Windows unmaps its image.
+    constexpr int maxAttempts = 11;
+    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        const DWORD error = move();
+        if (error == ERROR_SUCCESS) return true;
+        if (attempt == maxAttempts ||
+            (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION &&
+             error != ERROR_ACCESS_DENIED && error != ERROR_USER_MAPPED_FILE)) break;
+        wait(50);
+    }
+    DeleteFileW(staged.c_str());
+    return false;
+}
+
 inline bool stage_image(const Source& source, const Target& target) {
     if (!source.file || target.image.empty()) return false;
     {
@@ -210,10 +226,15 @@ inline bool stage_image(const Source& source, const Target& target) {
     File destination(handle, CloseHandle);
     const bool copied = copy_bytes(source.file.get(), destination.get());
     destination.reset();
-    if (copied && MoveFileExW(staged.c_str(), target.image.c_str(),
-                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
-    DeleteFileW(staged.c_str());
-    return false;
+    if (!copied) {
+        DeleteFileW(staged.c_str());
+        return false;
+    }
+    return publish_staged_image(staged, [&] {
+        if (MoveFileExW(staged.c_str(), target.image.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return DWORD{ERROR_SUCCESS};
+        return GetLastError();
+    }, Sleep);
 }
 
 template <class T>
@@ -311,6 +332,26 @@ inline bool protected_task_security(const wchar_t* sddl) {
            protected_acl(owner, acl, changeTask);
 }
 
+enum class Result { Ready, CopyFailed, RegistrationFailed, RegistrationCleanupFailed };
+
+template <class ReadDescriptor>
+bool verify_task_security(ReadDescriptor readDescriptor) {
+    BSTR effective = nullptr;
+    const HRESULT hr = readDescriptor(&effective);
+    const bool valid = hr == S_OK && effective && protected_task_security(effective);
+    SysFreeString(effective);
+    return valid;
+}
+
+template <class Verify, class Enable, class Disable, class Remove>
+Result finish_task_registration(Verify verify, Enable enable, Disable disable, Remove remove) {
+    if (verify() && enable()) return Result::Ready;
+    // An enable error can leave the task's state uncertain. Try both operations
+    // so the task is either removed or left disabled if deletion fails.
+    disable();
+    return remove() ? Result::RegistrationFailed : Result::RegistrationCleanupFailed;
+}
+
 class Scheduler {
 public:
     Scheduler() {
@@ -324,10 +365,11 @@ public:
         if (root.value) service->GetFolder(root.value, folder_.put());
     }
 
-    bool enabled(const wchar_t* name) const {
+    bool protected_enabled() const {
         ComPtr<IRegisteredTask> task;
         VARIANT_BOOL enabled = VARIANT_FALSE;
-        return SUCCEEDED(find(name, task)) && SUCCEEDED(task->get_Enabled(&enabled)) && enabled == VARIANT_TRUE;
+        return SUCCEEDED(find(taskName, task)) && task && SUCCEEDED(task->get_Enabled(&enabled)) &&
+               enabled == VARIANT_TRUE && has_protected_security(task);
     }
 
     bool disable(const wchar_t* name) const {
@@ -344,15 +386,15 @@ public:
         return SUCCEEDED(hr) || missing_task(hr);
     }
 
-    bool register_task(const Target& target, const std::wstring& sid) const {
-        if (!folder_ || sid.empty()) return false;
+    Result register_task(const Target& target, const std::wstring& sid) const {
+        if (!folder_ || sid.empty()) return Result::RegistrationFailed;
         const auto image = target.open_image();
-        if (!Target::valid_image(image.get())) return false;
+        if (!Target::valid_image(image.get())) return Result::RegistrationFailed;
         const Bstr name(taskName);
         const Bstr xml(task_definition(target, sid).c_str());
         const Bstr sddl(task_security(sid).c_str());
         const Bstr user(sid.c_str());
-        if (!name.value || !xml.value || !sddl.value || !user.value) return false;
+        if (!name.value || !xml.value || !sddl.value || !user.value) return Result::RegistrationFailed;
         VARIANT account{}, security{}, empty{};
         account.vt = security.vt = VT_BSTR;
         account.bstrVal = user.value;
@@ -361,15 +403,14 @@ public:
         const auto hr = folder_->RegisterTask(name.value, xml.value,
             TASK_CREATE | TASK_DISABLE | TASK_DONT_ADD_PRINCIPAL_ACE, account, empty,
             TASK_LOGON_INTERACTIVE_TOKEN, security, task.put());
-        if (hr != S_OK || !task) return false;
-
-        BSTR effective = nullptr;
-        if (FAILED(task->GetSecurityDescriptor(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &effective))) {
-            return false;
-        }
-        const bool protectedTask = effective && protected_task_security(effective);
-        SysFreeString(effective);
-        return protectedTask && SUCCEEDED(task->put_Enabled(VARIANT_TRUE));
+        if (FAILED(hr)) return Result::RegistrationFailed;
+        return finish_task_registration(
+            [&] { return hr == S_OK && task && has_protected_security(task); },
+            [&] { return task->put_Enabled(VARIANT_TRUE) == S_OK; },
+            [&] {
+                if (!task || task->put_Enabled(VARIANT_FALSE) != S_OK) disable(taskName);
+            },
+            [&] { return remove(taskName); });
     }
 
     bool start() const {
@@ -380,6 +421,12 @@ public:
     }
 
 private:
+    static bool has_protected_security(const ComPtr<IRegisteredTask>& task) {
+        return verify_task_security([&](BSTR* descriptor) {
+            return task->GetSecurityDescriptor(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, descriptor);
+        });
+    }
+
     HRESULT find(const wchar_t* name, ComPtr<IRegisteredTask>& task) const {
         if (!folder_) return E_FAIL;
         const Bstr path(name);
@@ -405,15 +452,13 @@ bool remove_tasks(Tasks& tasks) {
     return legacy && current;
 }
 
-enum class Result { Ready, CopyFailed, RegistrationFailed };
-
 // Call with the maintenance lock held and both task names disabled. The old
 // registration stays retired across staging and registration failures.
 template <class Tasks, class Stage, class Publish>
 Result replace_task(Tasks& tasks, Stage stage, Publish publish) {
     if (!remove_tasks(tasks)) return Result::RegistrationFailed;
     if (!stage()) return Result::CopyFailed;
-    return publish() ? Result::Ready : Result::RegistrationFailed;
+    return publish();
 }
 
 } // namespace protected_install

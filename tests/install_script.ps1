@@ -5,6 +5,7 @@ $mock.assetName = 'WinCompositorGuard.exe'
 $mock.releaseTag = 'v1.0.3'
 $mock.checksum = ''
 $mock.launches = 0
+$mock.exitCode = 0
 $mock.bytes = [Text.Encoding]::ASCII.GetBytes('isolated download fixture')
 
 function Invoke-RestMethod {
@@ -45,7 +46,7 @@ function Start-Process {
     } catch [IO.IOException] {
         # The child would open the image for read/execute while this lock is held.
     }
-    @{ ExitCode = 0 }
+    @{ ExitCode = $mock.exitCode }
 }
 
 function Test-Rejection($message) {
@@ -84,6 +85,16 @@ try {
     Invoke-Expression (Get-Content -LiteralPath $installer -Raw)
     if ($mock.launches -ne 1) { throw 'Expected exactly one verified launch.' }
     if ([IO.Directory]::GetFileSystemEntries($mock.fixture).Length -ne 0) { throw 'Staging files were left behind.' }
+
+    $mock.exitCode = 10
+    try {
+        & $installer
+        throw 'Installer unexpectedly succeeded after a rollback failure.'
+    } catch {
+        if ($_.Exception.Message -notlike '*could not remove the failed logon task*') { throw }
+    }
+    if ($mock.launches -ne 2) { throw 'Expected a second verified launch for rollback failure.' }
+    if ([IO.Directory]::GetFileSystemEntries($mock.fixture).Length -ne 0) { throw 'Failed setup left staging files.' }
 } finally {
     $env:TEMP = $originalTemp
     $env:TMP = $originalTmp

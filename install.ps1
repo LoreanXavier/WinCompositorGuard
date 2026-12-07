@@ -113,6 +113,7 @@ try {
             6 { throw 'Setup could not register the protected logon task. Check Task Scheduler and retry.' }
             7 { throw 'Setup registered the logon task but Task Scheduler did not accept the launch request. Try starting WinCompositorGuard Protected in Task Scheduler.' }
             9 { throw 'Setup could not disable the existing logon tasks. Check Task Scheduler and retry.' }
+            10 { throw 'Setup could not remove the failed logon task. Check WinCompositorGuard Protected in Task Scheduler.' }
         }
         throw "WinCompositorGuard --install failed with exit code $($p.ExitCode)."
     }

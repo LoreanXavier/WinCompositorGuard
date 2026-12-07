@@ -217,54 +217,134 @@ static std::wstring get_self_exe_path() {
     return length < capacity ? std::wstring(buf, length) : std::wstring{};
 }
 
+template <typename T>
+static bool query_token(HANDLE token, TOKEN_INFORMATION_CLASS info, T& value) {
+    DWORD size = 0;
+    return GetTokenInformation(token, info, &value, sizeof(value), &size) != FALSE;
+}
+
+static std::vector<BYTE> query_token(HANDLE token, TOKEN_INFORMATION_CLASS info) {
+    DWORD size = 0;
+    if (GetTokenInformation(token, info, nullptr, 0, &size) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size) return {};
+    std::vector<BYTE> buffer(size);
+    if (!GetTokenInformation(token, info, buffer.data(), size, &size)) return {};
+    return buffer;
+}
+
+static DWORD token_integrity(HANDLE token) {
+    const auto buffer = query_token(token, TokenIntegrityLevel);
+    if (buffer.empty()) return 0;
+    const auto label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data());
+    const auto sid = label->Label.Sid;
+    if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) != 1) return 0;
+    return *GetSidSubAuthority(sid, 0);
+}
+
+static bool normal_user_token(HANDLE token, HANDLE source) {
+    TOKEN_TYPE type{};
+    TOKEN_ELEVATION elevation{};
+    DWORD uiAccess = 0;
+    if (!query_token(token, TokenType, type) || type != TokenPrimary ||
+        !query_token(token, TokenElevation, elevation) || elevation.TokenIsElevated ||
+        !query_token(token, TokenUIAccess, uiAccess) || uiAccess ||
+        token_integrity(token) != SECURITY_MANDATORY_MEDIUM_RID) return false;
+
+    const auto user = query_token(token, TokenUser);
+    const auto sourceUser = query_token(source, TokenUser);
+    if (user.empty() || sourceUser.empty() ||
+        !EqualSid(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid,
+                  reinterpret_cast<const TOKEN_USER*>(sourceUser.data())->User.Sid)) return false;
+
+    const auto groups = query_token(token, TokenGroups);
+    if (groups.empty()) return false;
+    const auto list = reinterpret_cast<const TOKEN_GROUPS*>(groups.data());
+    for (DWORD i = 0; i < list->GroupCount; ++i) {
+        const auto& group = list->Groups[i];
+        if (!(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
+            (IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) ||
+             IsWellKnownSid(group.Sid, WinBuiltinPowerUsersSid))) return false;
+    }
+
+    // Verify that the primary token can produce local impersonation.
+    HANDLE impersonation = nullptr;
+    if (!DuplicateToken(token, SecurityImpersonation, &impersonation)) return false;
+    const UniqueHandle checkToken(impersonation, CloseHandle);
+    SECURITY_IMPERSONATION_LEVEL impersonationLevel{};
+    return query_token(checkToken.get(), TokenImpersonationLevel, impersonationLevel) &&
+           impersonationLevel == SecurityImpersonation;
+}
+
 static UniqueHandle limited_user_token() {
     HANDLE processToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &processToken)) {
         return UniqueHandle(nullptr, CloseHandle);
     }
-    const UniqueHandle token(processToken, CloseHandle);
-    TOKEN_ELEVATION_TYPE elevation{};
-    DWORD size = 0;
-    if (GetTokenInformation(token.get(), TokenElevationType, &elevation, sizeof(elevation), &size) &&
-        elevation == TokenElevationTypeFull) {
-        TOKEN_LINKED_TOKEN linked{};
-        if (GetTokenInformation(token.get(), TokenLinkedToken, &linked, sizeof(linked), &size)) {
-            return UniqueHandle(linked.LinkedToken, CloseHandle);
-        }
-    }
+    const UniqueHandle source(processToken, CloseHandle);
 
-    // Accounts without a split token can still access their profile with normal-user rights.
+    // A linked token can be identification-only. Derive a normal-user primary token
+    // from our own primary token regardless of whether the account has split tokens.
     SAFER_LEVEL_HANDLE level = nullptr;
-    if (!SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, nullptr)) {
+    if (!SaferCreateLevel(SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, nullptr)) {
         return UniqueHandle(nullptr, CloseHandle);
     }
-    HANDLE restricted = nullptr;
-    SaferComputeTokenFromLevel(level, token.get(), &restricted, 0, nullptr);
+    HANDLE saferToken = nullptr;
+    const BOOL computed = SaferComputeTokenFromLevel(level, source.get(), &saferToken, 0, nullptr);
     SaferCloseLevel(level);
-    return UniqueHandle(restricted, CloseHandle);
+    const UniqueHandle safer(saferToken, CloseHandle);
+    if (!computed || !safer) return UniqueHandle(nullptr, CloseHandle);
+
+    HANDLE strippedToken = nullptr;
+    if (!CreateRestrictedToken(safer.get(), DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr,
+                               0, nullptr, &strippedToken)) return UniqueHandle(nullptr, CloseHandle);
+    const UniqueHandle stripped(strippedToken, CloseHandle);
+    HANDLE primaryToken = nullptr;
+    constexpr DWORD access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE |
+                             TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+    if (!DuplicateTokenEx(stripped.get(), access, nullptr, SecurityImpersonation, TokenPrimary, &primaryToken)) {
+        return UniqueHandle(nullptr, CloseHandle);
+    }
+    UniqueHandle primary(primaryToken, CloseHandle);
+
+    const DWORD integrity = token_integrity(primary.get());
+    if (integrity < SECURITY_MANDATORY_MEDIUM_RID) return UniqueHandle(nullptr, CloseHandle);
+    if (integrity > SECURITY_MANDATORY_MEDIUM_RID) {
+        alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE]{};
+        DWORD size = sizeof(sid);
+        if (!CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size)) return UniqueHandle(nullptr, CloseHandle);
+        TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
+        if (!SetTokenInformation(primary.get(), TokenIntegrityLevel, &label, sizeof(label) + size)) {
+            return UniqueHandle(nullptr, CloseHandle);
+        }
+    }
+    if (!normal_user_token(primary.get(), source.get())) return UniqueHandle(nullptr, CloseHandle);
+    return primary;
 }
 
 class ProfileAccess {
 public:
-    explicit ProfileAccess(bool elevated) {
-        if (!elevated) {
-            active_ = true;
-        } else {
-            const auto limited = limited_user_token();
-            active_ = limited && ImpersonateLoggedOnUser(limited.get());
-            impersonating_ = active_;
+    explicit ProfileAccess(UniqueHandle* editorToken = nullptr) {
+        // Leave an existing caller's impersonation alone and fail closed.
+        HANDLE existing = nullptr;
+        if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &existing)) {
+            CloseHandle(existing);
+            return;
         }
+        if (GetLastError() != ERROR_NO_TOKEN) return;
+        auto token = limited_user_token();
+        if (!token || !ImpersonateLoggedOnUser(token.get())) return;
+        active_ = true;
+        if (editorToken) *editorToken = std::move(token);
     }
     ProfileAccess(const ProfileAccess&) = delete;
     ProfileAccess& operator=(const ProfileAccess&) = delete;
     ~ProfileAccess() {
         // Never continue privileged work if we fail to leave impersonation.
-        if (impersonating_ && !RevertToSelf()) std::terminate();
+        if (active_ && !RevertToSelf()) std::terminate();
     }
     explicit operator bool() const { return active_; }
 private:
     bool active_ = false;
-    bool impersonating_ = false;
 };
 
 static bool enable_privilege(const wchar_t* privName) {
@@ -285,17 +365,17 @@ static bool enable_privilege(const wchar_t* privName) {
     return ok;
 }
 
-static bool is_running_elevated() {
+static std::optional<bool> process_elevation() {
     HANDLE hToken = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) return false;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) return std::nullopt;
+    const UniqueHandle token(hToken, CloseHandle);
     TOKEN_ELEVATION elev{};
-    DWORD sz = sizeof(elev);
-    bool elevated = false;
-    if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &sz)) {
-        elevated = (elev.TokenIsElevated != 0);
-    }
-    CloseHandle(hToken);
-    return elevated;
+    if (!query_token(token.get(), TokenElevation, elev)) return std::nullopt;
+    return elev.TokenIsElevated != 0;
+}
+
+static bool is_running_elevated() {
+    return process_elevation().value_or(false);
 }
 
 static double qpc_now_ms() {
@@ -634,11 +714,11 @@ static void parse_csv_into(const std::wstring& val, std::unordered_set<std::wstr
     }
 }
 
-static void write_default_config_if_missing(const std::wstring& path) {
-    if (path.empty()) return;
-    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+static bool write_default_config_if_missing(const std::wstring& path) {
+    if (path.empty()) return false;
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return;
+    if (handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_EXISTS;
     const UniqueHandle file(handle, CloseHandle);
     constexpr char defaults[] =
         "# WinCompositorGuard configuration\n"
@@ -661,15 +741,18 @@ static void write_default_config_if_missing(const std::wstring& path) {
         "# Extra processes with global keyboard/mouse hooks to protect from Idle demotion\n"
         "extra_hook_protected =\n";
     DWORD written = 0;
-    WriteFile(file.get(), defaults, sizeof(defaults) - 1, &written, nullptr);
+    if (WriteFile(file.get(), defaults, sizeof(defaults) - 1, &written, nullptr) &&
+        written == sizeof(defaults) - 1) return true;
+    FILE_DISPOSITION_INFO discard{TRUE};
+    SetFileInformationByHandle(file.get(), FileDispositionInfo, &discard, sizeof(discard));
+    return false;
 }
 
-static void load_config_file(GuardConfig& cfg, bool elevated) {
-    const ProfileAccess profile(elevated);
+static void load_config_file(GuardConfig& cfg) {
+    const ProfileAccess profile;
     if (!profile) return;
-    std::wstring path = get_config_path();
-    if (path.empty()) return;
-    write_default_config_if_missing(path);
+    const auto path = get_config_path();
+    if (!write_default_config_if_missing(path)) return;
     const auto config = protected_install::open_file(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
     if (!config || !protected_install::ordinary_object(config.get(), false)) return;
     LARGE_INTEGER size{};
@@ -713,34 +796,36 @@ static void load_config_file(GuardConfig& cfg, bool elevated) {
     }
 }
 
-static void open_user_config() {
-    const bool elevated = is_running_elevated();
+static bool open_user_config() {
+    const auto elevated = process_elevation();
+    if (!elevated) return false;
+    UniqueHandle token(nullptr, CloseHandle);
     std::wstring config;
     {
-        const ProfileAccess profile(elevated);
-        if (!profile) return;
+        const ProfileAccess profile(&token);
+        if (!profile) return false;
         config = get_config_path();
-        write_default_config_if_missing(config);
+        if (!write_default_config_if_missing(config)) return false;
+        const auto file = protected_install::open_file(config, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+        if (!file || !protected_install::ordinary_object(file.get(), false)) return false;
     }
-    if (config.empty()) return;
-    if (!elevated) {
-        ShellExecuteW(nullptr, L"open", config.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return;
+    if (!*elevated) {
+        return reinterpret_cast<INT_PTR>(
+            ShellExecuteW(nullptr, L"open", config.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
     }
-    const auto token = limited_user_token();
     wchar_t system[MAX_PATH]{};
     const UINT length = GetSystemDirectoryW(system, MAX_PATH);
-    if (!token || !length || length >= MAX_PATH) return;
+    if (!length || length >= MAX_PATH) return false;
     const std::wstring editor = std::wstring(system) + L"\\notepad.exe";
     std::wstring command = L"\"" + editor + L"\" \"" + config + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (CreateProcessWithTokenW(token.get(), 0, editor.c_str(), command.data(), 0, nullptr, system,
-                                &startup, &process)) {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
+    if (!CreateProcessWithTokenW(token.get(), 0, editor.c_str(), command.data(), 0, nullptr, system,
+                                 &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -748,8 +833,7 @@ static void open_user_config() {
 // ---------------------------------------------------------------------------
 
 static bool is_autostart_installed() {
-    protected_install::Scheduler scheduler;
-    return scheduler.enabled(protected_install::taskName) || scheduler.enabled(protected_install::legacyTask);
+    return protected_install::Scheduler{}.protected_enabled();
 }
 
 static bool scheduled_start_allowed() {
@@ -760,7 +844,7 @@ static bool scheduled_start_allowed() {
     }
     const auto image = target.open_image();
     return protected_install::Target::valid_image(image.get()) &&
-           protected_install::Scheduler{}.enabled(protected_install::taskName);
+           is_autostart_installed();
 }
 
 class NamedMutex {
@@ -918,7 +1002,11 @@ static const wchar_t* set_tray_autostart(bool enabled, const LifecycleNames& nam
     }
     if (enabled) {
         const protected_install::Source source(get_self_exe_path());
-        if (install_autostart_task(scheduler, source) != protected_install::Result::Ready) {
+        const auto result = install_autostart_task(scheduler, source);
+        if (result == protected_install::Result::RegistrationCleanupFailed) {
+            return L"Could not remove the failed logon task. Check WinCompositorGuard Protected in Task Scheduler.";
+        }
+        if (result != protected_install::Result::Ready) {
             return L"Could not enable Start with Windows. Check Task Scheduler and the Program Files install folder.";
         }
     } else if (!protected_install::remove_tasks(scheduler)) {
@@ -2454,7 +2542,10 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_OPEN_CONFIG: {
-                    open_user_config();
+                    if (!open_user_config()) {
+                        MessageBoxW(hwnd, L"Could not open the configuration in a normal-user editor.",
+                                    APP_NAME, MB_OK | MB_ICONWARNING);
+                    }
                     break;
                 }
                 case ID_MENU_AUTOSTART: {
@@ -2549,6 +2640,7 @@ enum class OneShot { None, Install, Uninstall, Heal };
 constexpr DWORD INSTALL_COPY_FAILED = 5;
 constexpr DWORD TASK_REGISTRATION_FAILED = 6;
 constexpr DWORD INSTALLED_START_FAILED = 7;
+constexpr DWORD TASK_REGISTRATION_CLEANUP_FAILED = 10;
 
 struct ChildExit {
     std::optional<DWORD> code;
@@ -2609,6 +2701,10 @@ static int report_one_shot(OneShot command, DWORD status) {
             std::cerr << "Could not register the WinCompositorGuard logon task. "
                          "Check Task Scheduler and retry.\n";
             break;
+        case TASK_REGISTRATION_CLEANUP_FAILED:
+            std::cerr << "Could not remove the failed logon task. "
+                         "Check WinCompositorGuard Protected in Task Scheduler.\n";
+            break;
         case INSTALLED_START_FAILED:
             std::cerr << "The logon task was registered, but Task Scheduler did not accept the launch request. "
                          "Try starting WinCompositorGuard Protected in Task Scheduler.\n";
@@ -2640,6 +2736,7 @@ static DWORD run_setup(OneShot command, const protected_install::Source* source)
 
     const auto installed = install_autostart_task(scheduler, *source);
     if (installed == protected_install::Result::CopyFailed) return INSTALL_COPY_FAILED;
+    if (installed == protected_install::Result::RegistrationCleanupFailed) return TASK_REGISTRATION_CLEANUP_FAILED;
     if (installed != protected_install::Result::Ready) return TASK_REGISTRATION_FAILED;
     if (read_mmcss_responsiveness() == 0) fix_mmcss_responsiveness();
 
@@ -2747,7 +2844,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         if (started != DaemonStart::Ready) return started == DaemonStart::Failed ? 1 : 0;
     }
 
-    load_config_file(cfg, elevated);
+    load_config_file(cfg);
     if (disableCoreIsolation) cfg.isolateInteractiveCore = false;
     if (autoHealOverride) cfg.autoHealDwm = *autoHealOverride;
 
