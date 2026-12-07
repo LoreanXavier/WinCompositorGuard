@@ -14,7 +14,7 @@ void check(bool condition, const char* message) {
 class Child {
 public:
     explicit Child(const std::wstring& args)
-        : process_(nullptr, CloseHandle) {
+        : process_(nullptr, CloseHandle), thread_(nullptr, CloseHandle) {
         const auto image = get_self_exe_path();
         std::wstring command = L"\"" + image + L"\" " + args;
         STARTUPINFOW startup{sizeof(startup)};
@@ -22,7 +22,7 @@ public:
         check(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                              nullptr, nullptr, &startup, &process), "create disposable child");
         process_.reset(process.hProcess);
-        CloseHandle(process.hThread);
+        thread_.reset(process.hThread);
         pid = process.dwProcessId;
     }
 
@@ -34,10 +34,12 @@ public:
     }
 
     HANDLE handle() const { return process_.get(); }
+    HANDLE primary_thread() const { return thread_.get(); }
     uint32_t pid = 0;
 
 private:
     UniqueHandle process_;
+    UniqueHandle thread_;
 };
 
 struct TestMasks {
@@ -89,6 +91,165 @@ ProcSample sample_for(uint32_t pid) {
     return sample;
 }
 
+void test_shutdown_resume() {
+    auto cfg = test_config();
+    cfg.paused.store(true);
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, TRUE, nullptr), CloseHandle);
+    check(!!shutdown, "create signalled resume shutdown event");
+    StabilityEngine engine(cfg, CpuTopology{}, false, shutdown.get());
+
+    check(!engine.set_paused(false), "resume accepted a pending shutdown");
+    check(cfg.paused.load(), "pending shutdown left enforcement unpaused");
+    check(ResetEvent(shutdown.get()), "clear resume shutdown event");
+    check(engine.set_paused(false) && !cfg.paused.load(), "resume failed without a pending shutdown");
+}
+
+void test_shutdown_step(const TestMasks& masks) {
+    Child workload(L"idle");
+    set_mask(workload, masks.baseline());
+    const Samples samples{{workload.pid, sample_for(workload.pid)}};
+    auto cfg = test_config();
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, TRUE, nullptr), CloseHandle);
+    check(!!shutdown, "create signalled step shutdown event");
+    const auto topo = masks.topology();
+    StabilityEngine engine(cfg, topo, false, shutdown.get());
+
+    check(!cfg.paused.load(), "step shutdown check requires unpaused enforcement");
+    engine.step(samples, samples, 1.0);
+    check(read_mask(workload.handle()) == masks.baseline(), "step changed affinity during shutdown");
+    check(engine.total_affinity_isolated() == 0, "step acquired affinity ownership during shutdown");
+    check(ResetEvent(shutdown.get()), "clear step shutdown event");
+    engine.step(samples, samples, 1.0);
+    check(read_mask(workload.handle()) == masks.oneWorkloadCpu &&
+          engine.total_affinity_isolated() == 1, "step did not isolate the eligible workload without shutdown");
+}
+
+ProcSample compositor_sample(const Child& child) {
+    auto sample = sample_for(child.pid);
+    sample.lowerName = L"dwm.exe";
+    return sample;
+}
+
+class AutoHealTest {
+public:
+    AutoHealTest() {
+        check(!!shutdown, "create auto-heal shutdown event");
+        cfg.autoHealDwm = true;
+        cfg.dwmHealSeconds = 0.01;
+        engine.use_dwm_test_snapshot(snapshot);
+
+        const auto thread = child.primary_thread();
+        const auto tid = GetThreadId(thread);
+        FILETIME created{}, exited{}, kernel{}, user{};
+        check(tid && GetThreadTimes(thread, &created, &exited, &kernel, &user),
+              "read disposable compositor's primary thread identity");
+        cpu = {{dwm_identity(snapshot.at(child.pid)), tid, filetime_ticks(created)}, 95.0};
+    }
+
+    void observe(double startMs = qpc_now_ms()) {
+        // Timestamp non-overlapping probe windows in the same clock domain as the
+        // engine. Each window exceeds the recovery threshold, independent of timer granularity.
+        const double endMs = startMs + 20.0;
+        while (qpc_now_ms() < endMs) Sleep(1);
+        engine.observe_dwm(cpu, stats, startMs, endMs);
+    }
+
+    void expect_no_recovery(const char* message) {
+        // The attempt is logged synchronously, even if a later termination guard blocks it.
+        for (const auto& entry : engine.logs_copy()) {
+            check(!entry.message.starts_with("AUTO-HEAL:"), message);
+        }
+        check(WaitForSingleObject(child.handle(), 0) == WAIT_TIMEOUT, message);
+    }
+
+    void expect_restart() {
+        observe();
+        check(WaitForSingleObject(child.handle(), waitMs) == WAIT_OBJECT_0,
+              "consecutive fresh observations did not restart the disposable compositor");
+        DWORD exitCode = 0;
+        check(GetExitCodeProcess(child.handle(), &exitCode) && exitCode == 0,
+              "disposable compositor did not exit via clean recovery");
+    }
+
+    Child child{L"idle"};
+    Samples snapshot{{child.pid, compositor_sample(child)}};
+    GuardConfig cfg = test_config();
+    UniqueHandle shutdown{CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle};
+    StabilityEngine engine{cfg, CpuTopology{}, true, shutdown.get()};
+
+private:
+    DwmCpu cpu{};
+    const CompositorStats stats{.dwmHz = 10.0, .dwmTargetHz = 60.0, .valid = true};
+};
+
+void test_observe_dwm() {
+    if (!current_interactive_session()) {
+        std::cout << "Skipping DWM auto-heal checks in session 0.\n";
+        return;
+    }
+    {
+        AutoHealTest test;
+        test.observe();
+        test.expect_no_recovery("one observation triggered auto-heal");
+        test.expect_restart();
+    }
+    {
+        AutoHealTest test;
+        test.observe();
+        check(test.engine.set_paused(true), "pause with a pending auto-heal streak");
+        test.observe();
+        test.observe();
+        test.expect_no_recovery("DWM auto-heal attempted recovery while paused");
+        check(test.engine.set_paused(false), "resume after blocked auto-heal");
+        test.observe();
+        test.expect_no_recovery("an observation before resume contributed to auto-heal");
+        test.expect_restart();
+    }
+    {
+        AutoHealTest test;
+        test.observe();
+        check(test.engine.set_paused(true) && test.engine.set_paused(false), "pause and immediately resume");
+        test.observe();
+        test.expect_no_recovery("pause and resume retained the earlier auto-heal streak");
+        test.expect_restart();
+    }
+    {
+        AutoHealTest test;
+        // A probe that started before the manual restart arrives after it.
+        const double oldStartMs = qpc_now_ms() - 1.0;
+        // Temporarily remove the only candidate so manual recovery can't end the test.
+        auto candidate = test.snapshot.extract(test.child.pid);
+        check(test.engine.restart_dwm_cleanly() == DwmRestart::NotFound, "manual restart with no candidate");
+        test.snapshot.insert(std::move(candidate));
+        test.observe(oldStartMs);
+        test.observe();
+        test.expect_no_recovery("a probe started before manual restart contributed to auto-heal");
+        test.expect_restart();
+    }
+    {
+        AutoHealTest test;
+        test.cfg.monitorOnly = true;
+        test.observe();
+        test.observe();
+        test.expect_no_recovery("DWM auto-heal attempted recovery in monitor-only mode");
+        test.cfg.monitorOnly = false;
+        test.observe();
+        test.expect_no_recovery("monitor-only observations contributed to auto-heal");
+        test.expect_restart();
+    }
+    {
+        AutoHealTest test;
+        check(SetEvent(test.shutdown.get()), "signal shutdown before auto-heal observations");
+        test.observe();
+        test.observe();
+        test.expect_no_recovery("DWM auto-heal attempted recovery during shutdown");
+        check(ResetEvent(test.shutdown.get()), "clear auto-heal shutdown event");
+        test.observe();
+        test.expect_no_recovery("shutdown observations contributed to auto-heal");
+        test.expect_restart();
+    }
+}
+
 void test_affinity(const TestMasks& masks) {
     Child workload(L"idle");
     auto cfg = test_config();
@@ -118,8 +279,7 @@ void test_affinity(const TestMasks& masks) {
     engine.use_dwm_test_snapshot(dwmSamples);
     {
         Child compositor(L"idle");
-        auto compositorSample = sample_for(compositor.pid);
-        compositorSample.lowerName = L"dwm.exe";
+        auto compositorSample = compositor_sample(compositor);
         samples.emplace(compositor.pid, compositorSample);
         check(engine.restart_dwm_cleanly() == DwmRestart::NotFound, "missing local compositor did not report not-found");
         auto& candidate = dwmSamples.emplace(compositor.pid, std::move(compositorSample)).first->second;
@@ -355,6 +515,8 @@ int main(int argc, char** argv) {
         test_child_status();
         test_concurrent_handoff();
         test_publication_and_scheduled_start();
+        test_shutdown_resume();
+        test_observe_dwm();
 
         auto available = read_mask(GetCurrentProcess());
         const auto first = available & -available;
@@ -367,6 +529,7 @@ int main(int argc, char** argv) {
             return 77;
         }
         const TestMasks masks{first, second, third};
+        test_shutdown_step(masks);
         test_affinity(masks);
         test_handoff(masks, L"cooperative", MaintenanceAccess::Ready);
         test_handoff(masks, L"legacy", MaintenanceAccess::NoShutdownChannel);
