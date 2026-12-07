@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -29,7 +30,9 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -57,6 +60,9 @@ inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.2";
 inline constexpr const char*    APP_VERSION_A    = "1.0.2";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
+inline constexpr const wchar_t* SHUTDOWN_EVENT_NAME = L"Global\\WinCompositorGuard_Shutdown_v1";
+
+using UniqueHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
 
 // Tray & menu IDs
 constexpr UINT WM_TRAYICON             = WM_APP + 1;
@@ -692,25 +698,52 @@ static bool write_utf16le_file(const std::wstring& path, const std::wstring& con
     return ok != FALSE;
 }
 
-static void stop_other_instances_gracefully() {
-    // 1. Politely close any existing tray window so it calls NIM_DELETE (zero ghost tray icons)
-    if (HWND hOld = FindWindowW(TRAY_WND_CLASS, nullptr)) {
-        DWORD oldPid = 0;
-        GetWindowThreadProcessId(hOld, &oldPid);
-        if (oldPid != 0 && oldPid != GetCurrentProcessId()) {
-            PostMessageW(hOld, WM_CLOSE, 0, 0);
-            HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, oldPid);
-            if (hProc) {
-                WaitForSingleObject(hProc, 1800);
-                CloseHandle(hProc);
-            } else {
-                Sleep(400);
-            }
+class DaemonMutex {
+public:
+    explicit DaemonMutex(const wchar_t* name = MUTEX_NAME)
+        : handle_(CreateMutexW(nullptr, FALSE, name), CloseHandle) {}
+
+    ~DaemonMutex() { release(); }
+
+    DWORD acquire(DWORD timeoutMs) {
+        if (!handle_) return WAIT_FAILED;
+        const DWORD result = WaitForSingleObject(handle_.get(), timeoutMs);
+        owned_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+        return result;
+    }
+
+    void release() {
+        if (owned_) ReleaseMutex(handle_.get());
+        owned_ = false;
+        handle_.reset();
+    }
+
+private:
+    UniqueHandle handle_;
+    bool owned_ = false;
+};
+
+enum class MaintenanceAccess { Ready = 0, NoShutdownChannel = 2, UncleanShutdown = 3, Unavailable = 4 };
+
+// Keep the mutex across maintenance so another daemon cannot enforce while we replace it.
+static MaintenanceAccess acquire_daemon_for_maintenance(
+        DaemonMutex& mutex, const wchar_t* eventName = SHUTDOWN_EVENT_NAME, DWORD timeoutMs = 15000) {
+    DWORD result = mutex.acquire(0);
+    if (result == WAIT_TIMEOUT) {
+        UniqueHandle request(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName), CloseHandle);
+        if (!request) {
+            // The daemon may have released the mutex while we opened the event.
+            result = mutex.acquire(0);
+            if (result == WAIT_TIMEOUT) return MaintenanceAccess::NoShutdownChannel;
+        } else {
+            if (!SetEvent(request.get())) return MaintenanceAccess::Unavailable;
+            request.reset();
+            result = mutex.acquire(timeoutMs);
         }
     }
-    // 2. Fallback hard stop for any headless/stuck older instance
-    run_hidden_command(L"taskkill.exe /F /IM WinCompositorGuard.exe /FI \"PID ne " + std::to_wstring(GetCurrentProcessId()) + L"\"");
-    Sleep(250);
+    if (result == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
+    if (result == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
+    return MaintenanceAccess::Unavailable;
 }
 
 static bool copy_file_with_retry(const std::wstring& src, const std::wstring& dst) {
@@ -747,8 +780,6 @@ static bool launch_detached(const std::wstring& exePath, const std::wstring& arg
 static bool install_autostart_task(const std::wstring& exePath, std::wstring* outInstalledExe = nullptr) {
     std::wstring targetDir = get_appdata_dir();
     std::wstring targetExe = targetDir + L"\\WinCompositorGuard.exe";
-    stop_other_instances_gracefully();
-
     if (to_lower(exePath) != to_lower(targetExe)) {
         if (!copy_file_with_retry(exePath, targetExe)) {
             return false;
@@ -962,7 +993,11 @@ public:
     }
     void set_low_overhead(bool v) { lowOverhead_.store(v); }
     void stop() {
-        running_.store(false);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            running_.store(false);
+        }
+        wake_.notify_one();
         if (worker_.joinable()) worker_.join();
     }
     CompositorStats snapshot() const {
@@ -1144,11 +1179,10 @@ private:
                 st.dwmTargetHz = static_cast<double>(observedFastDwmClock ? disp.maxHz : disp.primaryHz);
             }
 
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                stats_ = st;
-            }
-            Sleep(lowOverhead_.load() ? 2500 : 180);
+            std::unique_lock<std::mutex> lk(mu_);
+            stats_ = st;
+            wake_.wait_for(lk, std::chrono::milliseconds(lowOverhead_.load() ? 2500 : 180),
+                           [this] { return !running_.load(); });
         }
 
         dxgi.release();
@@ -1158,6 +1192,7 @@ private:
     std::atomic<bool> running_{false};
     std::thread worker_;
     mutable std::mutex mu_;
+    std::condition_variable wake_;
     CompositorStats stats_{};
 };
 
@@ -1176,6 +1211,7 @@ struct ThreadSample {
 
 struct ProcSample {
     uint32_t pid = 0;
+    uint64_t creationTime = 0;
     std::wstring name;
     std::wstring lowerName;
     int64_t totalTime100ns = 0;
@@ -1218,6 +1254,7 @@ public:
             if (pid != 0) {
                 ProcSample ps{};
                 ps.pid = pid;
+                ps.creationTime = static_cast<uint64_t>(spi->CreateTime.QuadPart);
                 if (spi->ImageName.Buffer && spi->ImageName.Length > 0) {
                     ps.name.assign(spi->ImageName.Buffer, spi->ImageName.Length / sizeof(wchar_t));
                 } else {
@@ -1313,7 +1350,7 @@ public:
         for (const auto& [pid, p2] : cur) {
             alivePids.insert(pid);
             auto it1 = prev.find(pid);
-            if (it1 == prev.end()) continue;
+            if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) continue;
             const auto& p1 = it1->second;
 
             double procCorePct = (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0);
@@ -1388,7 +1425,7 @@ public:
             // 2. Dynamic Core Lane Isolation (no hardcoded game list needed)
             if (cfg_.isolateInteractiveCore && topo_.workloadLaneMask != topo_.fullMask) {
                 if (p2.lowerName == L"dwm.exe") {
-                    apply_affinity(pid, topo_.interactiveLaneMask, p2.name, /*isInteractive=*/true);
+                    apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
                     disable_power_throttling(pid);
                 } else if (!isInteractive && !isImmune) {
                     bool isHeavy = (procCorePct >= cfg_.autoIsolateCpuPct) ||
@@ -1396,7 +1433,7 @@ public:
                                    (cfg_.compilerThrottleProcs.count(p2.lowerName) > 0) ||
                                    (cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0);
                     if (isHeavy) {
-                        apply_affinity(pid, topo_.workloadLaneMask, p2.name, /*isInteractive=*/false);
+                        apply_affinity(pid, p2, topo_.workloadLaneMask, /*isInteractive=*/false);
                     }
                 }
             }
@@ -1430,12 +1467,11 @@ public:
             else ++it;
         }
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
-            if (!alivePids.count(it->first)) it = affinityApplied_.erase(it);
-            else ++it;
-        }
-        for (auto it = originalAffinity_.begin(); it != originalAffinity_.end(); ) {
-            if (!alivePids.count(it->first)) it = originalAffinity_.erase(it);
-            else ++it;
+            if (WaitForSingleObject(it->second.process.get(), 0) == WAIT_OBJECT_0) {
+                it = affinityApplied_.erase(it);
+            } else {
+                ++it;
+            }
         }
         for (auto it = powerThrottleDisabledPids_.begin(); it != powerThrottleDisabledPids_.end(); ) {
             if (!alivePids.count(*it)) it = powerThrottleDisabledPids_.erase(it);
@@ -1468,13 +1504,7 @@ public:
             log("AUTO-HEAL: DWM stalled (" + std::to_string((int)comp.dwmHz) + "Hz / " +
                 std::to_string((int)refHz) + "Hz, hotTID=" + std::to_string((int)sum.dwmHotTidCpuPct) +
                 "%). Performing clean DWM reset...");
-            if (restart_dwm_unlocked(sum.dwmPid)) {
-                dwmBadStreak_ = 0;
-                gpuPrioApplied_.clear();
-                affinityApplied_.clear();
-                originalAffinity_.clear();
-                powerThrottleDisabledPids_.clear();
-            }
+            restart_dwm_unlocked(sum.dwmPid);
         }
 
         lastSummary_ = sum;
@@ -1483,35 +1513,32 @@ public:
 
     bool restart_dwm_cleanly(uint32_t dwmPid) {
         std::lock_guard<std::mutex> lk(mu_);
-        bool ok = restart_dwm_unlocked(dwmPid);
-        if (ok) {
-            gpuPrioApplied_.clear();
-            affinityApplied_.clear();
-            originalAffinity_.clear();
-            powerThrottleDisabledPids_.clear();
-            dwmBadStreak_ = 0;
-        }
-        return ok;
+        return restart_dwm_unlocked(dwmPid);
     }
 
-    void reset_all_affinities_on_exit() {
+    bool set_paused(bool paused) {
         std::lock_guard<std::mutex> lk(mu_);
-        for (const auto& [pid, _] : affinityApplied_) {
-            HANDLE h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
-            if (!h) continue;
-            DWORD_PTR pm = 0, sm = 0;
-            if (GetProcessAffinityMask(h, &pm, &sm) && sm != 0) {
-                DWORD_PTR restoreMask = sm;
-                auto oit = originalAffinity_.find(pid);
-                if (oit != originalAffinity_.end() && (oit->second & sm) != 0) {
-                    restoreMask = oit->second & sm;
-                }
-                SetProcessAffinityMask(h, restoreMask);
+        cfg_.paused.store(true);
+        for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
+            const auto& owned = it->second;
+            HANDLE process = owned.process.get();
+            DWORD_PTR current = 0, system = 0;
+            const bool restoredOrChanged = GetProcessAffinityMask(process, &current, &system) &&
+                (current != owned.applied ||
+                 ((owned.original & system) == owned.original &&
+                  SetProcessAffinityMask(process, owned.original)));
+            if (restoredOrChanged || WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+                it = affinityApplied_.erase(it);
+            } else {
+                ++it;
             }
-            CloseHandle(h);
         }
-        affinityApplied_.clear();
-        originalAffinity_.clear();
+        if (!affinityApplied_.empty()) {
+            log("Could not restore every owned affinity mask. Enforcement remains paused.");
+            return false;
+        }
+        cfg_.paused.store(paused);
+        return true;
     }
 
     TickSummary last_summary() const {
@@ -1537,7 +1564,12 @@ private:
         }
         BOOL ok = TerminateProcess(h, 0);
         CloseHandle(h);
-        if (ok) log("Cleanly restarted dwm.exe (Windows respawns fresh compositor in ~300ms).");
+        if (ok) {
+            gpuPrioApplied_.erase(dwmPid);
+            powerThrottleDisabledPids_.erase(dwmPid);
+            dwmBadStreak_ = 0;
+            log("Cleanly restarted dwm.exe (Windows respawns fresh compositor in ~300ms).");
+        }
         return ok != FALSE;
     }
 
@@ -1595,31 +1627,33 @@ private:
         }
     }
 
-    void apply_affinity(uint32_t pid, DWORD_PTR mask, const std::wstring& procName, bool isInteractive) {
-        auto it = affinityApplied_.find(pid);
-        if (it != affinityApplied_.end() && it->second == mask) return;
+    void apply_affinity(uint32_t pid, const ProcSample& sample, DWORD_PTR mask, bool isInteractive) {
+        if (affinityApplied_.count(pid)) return;
 
-        HANDLE h = open_proc_cached(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION);
-        if (!h) return;
+        UniqueHandle process(open_proc_cached(pid, SYNCHRONIZE | PROCESS_SET_INFORMATION |
+                                             PROCESS_QUERY_INFORMATION), CloseHandle);
+        if (!process) return;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) return;
+        const uint64_t creationTime = (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        if (creationTime != sample.creationTime) return;
+
         DWORD_PTR procMask = 0, sysMask = 0;
-        if (GetProcessAffinityMask(h, &procMask, &sysMask)) {
-            DWORD_PTR effective = mask & sysMask;
-            if (effective != 0 && procMask != effective) {
-                if (SetProcessAffinityMask(h, effective)) {
-                    if (!originalAffinity_.count(pid)) {
-                        originalAffinity_[pid] = procMask;
-                    }
-                    affinityApplied_[pid] = mask;
-                    std::ostringstream oss;
-                    oss << "Core Lane [" << (isInteractive ? "DWM-RESERVED" : "WORKLOAD") << "]: "
-                        << wide_to_utf8(procName) << " (PID " << pid << ") mask=0x" << std::hex << effective;
-                    log(oss.str());
-                }
-            } else if (procMask == effective) {
-                affinityApplied_[pid] = mask;
-            }
+        if (!GetProcessAffinityMask(process.get(), &procMask, &sysMask) || procMask == 0) return;
+        DWORD_PTR effective = mask & sysMask;
+        if (!isInteractive) effective &= procMask;
+        if (effective == 0 || effective == procMask) return;
+
+        // Retain this exact process object across scans, pauses and DWM restarts.
+        auto it = affinityApplied_.emplace(pid, OwnedAffinity{std::move(process), procMask, effective}).first;
+        if (!SetProcessAffinityMask(it->second.process.get(), effective)) {
+            affinityApplied_.erase(it);
+            return;
         }
-        CloseHandle(h);
+        std::ostringstream oss;
+        oss << "Core Lane [" << (isInteractive ? "DWM-RESERVED" : "WORKLOAD") << "]: "
+            << wide_to_utf8(sample.name) << " (PID " << pid << ") mask=0x" << std::hex << effective;
+        log(oss.str());
     }
 
     void disable_power_throttling(uint32_t pid) {
@@ -1671,8 +1705,12 @@ private:
 
     std::unordered_map<uint32_t, int> runawayStreaks_;
     std::unordered_map<uint32_t, int> gpuPrioApplied_;
-    std::unordered_map<uint32_t, DWORD_PTR> affinityApplied_;
-    std::unordered_map<uint32_t, DWORD_PTR> originalAffinity_;
+    struct OwnedAffinity {
+        UniqueHandle process;
+        DWORD_PTR original;
+        DWORD_PTR applied;
+    };
+    std::unordered_map<uint32_t, OwnedAffinity> affinityApplied_;
     std::unordered_set<uint32_t> powerThrottleDisabledPids_;
     std::unordered_set<uint32_t> accessDeniedPids_;
     std::unordered_set<uint32_t> accessDeniedTids_;
@@ -2015,6 +2053,7 @@ struct TrayContext {
     HICON iconRed = nullptr;
     HICON iconGray = nullptr;
     HWND hwnd = nullptr;
+    HANDLE shutdownRequest = nullptr;
 };
 
 static TrayContext* g_tray = nullptr;
@@ -2041,7 +2080,8 @@ static void update_tray_icon_and_tip() {
     const wchar_t* state = L"OK";
     if (g_tray->cfg->paused.load()) {
         icon = g_tray->iconGray;
-        state = L"PAUSED";
+        state = g_tray->engine->total_affinity_isolated() > 0
+            ? L"PAUSED, AFFINITY RESTORE PENDING" : L"PAUSED";
     } else if (comp.valid && refHz > 30.0) {
         double ratio = comp.dwmHz / refHz;
         if (ratio < 0.45) { icon = g_tray->iconRed; state = L"STALLED"; }
@@ -2162,15 +2202,12 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_PAUSE: {
-                    bool nextPaused = !g_tray->cfg->paused.load();
-                    g_tray->cfg->paused.store(nextPaused);
-                    if (nextPaused) g_tray->engine->reset_all_affinities_on_exit();
+                    g_tray->engine->set_paused(!g_tray->cfg->paused.load());
                     update_tray_icon_and_tip();
                     break;
                 }
                 case ID_MENU_EXIT:
-                    g_stop.store(true);
-                    PostQuitMessage(0);
+                    SetEvent(g_tray->shutdownRequest);
                     break;
                 default:
                     break;
@@ -2183,8 +2220,13 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
     }
     if (msg == WM_CLOSE) {
-        g_stop.store(true);
-        DestroyWindow(hwnd);
+        if (g_tray) SetEvent(g_tray->shutdownRequest);
+        return 0;
+    }
+    if (msg == WM_ENDSESSION && wParam && g_tray) {
+        // Windows may terminate the process before the message loop resumes.
+        g_tray->engine->set_paused(true);
+        SetEvent(g_tray->shutdownRequest);
         return 0;
     }
     if (msg == WM_DESTROY) {
@@ -2221,7 +2263,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
     GuardConfig cfg{};
-    load_config_file(cfg);
 
     bool silentMode = false;
     bool onceMode = false;
@@ -2229,6 +2270,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     bool uninstallMode = false;
     bool healNowMode = false;
     bool helpMode = false;
+    bool disableCoreIsolation = false;
+    std::optional<bool> autoHealOverride;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = to_lower(argv[i]);
@@ -2239,9 +2282,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         else if (a == L"--install") installMode = true;
         else if (a == L"--uninstall") uninstallMode = true;
         else if (a == L"--heal-dwm" || a == L"--heal-dwm-now") healNowMode = true;
-        else if (a == L"--auto-heal-dwm") cfg.autoHealDwm = true;
-        else if (a == L"--no-auto-heal") cfg.autoHealDwm = false;
-        else if (a == L"--no-core-iso") cfg.isolateInteractiveCore = false;
+        else if (a == L"--auto-heal-dwm") autoHealOverride = true;
+        else if (a == L"--no-auto-heal") autoHealOverride = false;
+        else if (a == L"--no-core-iso") disableCoreIsolation = true;
         else if (a == L"--help" || a == L"-h" || a == L"/?") helpMode = true;
     }
 
@@ -2271,30 +2314,45 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     if (argv) LocalFree(argv);
 
-    if (uninstallMode) {
-        uninstall_autostart_task();
-        stop_other_instances_gracefully();
-        attach_or_alloc_console(false);
-        std::cout << "WinCompositorGuard startup task removed and daemon stopped.\n";
-        return 0;
-    }
-
-    if (installMode) {
+    if (uninstallMode || installMode) {
+        DaemonMutex daemonMutex;
+        const auto access = acquire_daemon_for_maintenance(daemonMutex);
+        if (access != MaintenanceAccess::Ready) {
+            attach_or_alloc_console(false);
+            if (access == MaintenanceAccess::NoShutdownChannel) {
+                std::cerr << "The active instance has no compatible shutdown channel. If it is a legacy "
+                             "version, disable its logon task and reboot before retrying.\n";
+            } else if (access == MaintenanceAccess::UncleanShutdown) {
+                std::cerr << "The active instance exited without completing the affinity handoff. "
+                             "Reboot before retrying.\n";
+            } else {
+                std::cerr << "Could not confirm that the active instance restored affinity and stopped.\n";
+            }
+            return static_cast<int>(access);
+        }
+        if (uninstallMode) {
+            if (!uninstall_autostart_task()) return 1;
+            attach_or_alloc_console(false);
+            std::cout << "WinCompositorGuard startup task removed and daemon stopped.\n";
+            return 0;
+        }
         std::wstring installedExe;
-        bool okTask = install_autostart_task(get_self_exe_path(), &installedExe);
+        if (!install_autostart_task(get_self_exe_path(), &installedExe)) return 1;
         if (read_mmcss_responsiveness() == 0) {
             fix_mmcss_responsiveness();
         }
-        if (okTask) {
-            // Start via Task Scheduler first so the daemon runs completely outside the
-            // installer's job/process tree (prevents PowerShell Start-Process -Wait from hanging).
-            if (run_hidden_command(L"schtasks.exe /Run /TN \"WinCompositorGuard\"") != 0) {
-                launch_detached(installedExe, L"--tray");
-            }
-            return 0;
+        daemonMutex.release();
+        // Start via Task Scheduler first so the daemon runs completely outside the
+        // installer's job/process tree (prevents PowerShell Start-Process -Wait from hanging).
+        if (run_hidden_command(L"schtasks.exe /Run /TN \"WinCompositorGuard\"") != 0) {
+            return launch_detached(installedExe, L"--tray") ? 0 : 1;
         }
-        return 1;
+        return 0;
     }
+
+    load_config_file(cfg);
+    if (disableCoreIsolation) cfg.isolateInteractiveCore = false;
+    if (autoHealOverride) cfg.autoHealDwm = *autoHealOverride;
 
     // Clean up any .old binary left over from a previous self-update
     DeleteFileW((get_self_exe_path() + L".old").c_str());
@@ -2347,11 +2405,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     // Enforce single active daemon instance
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, MUTEX_NAME);
-    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(hMutex);
-        return 0;
-    }
+    DaemonMutex daemonMutex;
+    const DWORD acquired = daemonMutex.acquire(0);
+    if (acquired != WAIT_OBJECT_0) return acquired == WAIT_TIMEOUT ? 0 : 1;
+
+    UniqueHandle shutdownRequest(CreateEventW(nullptr, TRUE, FALSE, SHUTDOWN_EVENT_NAME), CloseHandle);
+    if (!shutdownRequest || GetLastError() == ERROR_ALREADY_EXISTS) return 1;
+    UniqueHandle stopWorker(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    if (!stopWorker) return 1;
 
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 
@@ -2362,9 +2423,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::thread guardThread([&]() {
         auto prevSnap = scanner.snapshot();
         double prevTime = qpc_now_ms();
-        while (!g_stop.load()) {
-            Sleep(cfg.pollIntervalMs);
-            if (g_stop.load()) break;
+        while (WaitForSingleObject(stopWorker.get(), cfg.pollIntervalMs) == WAIT_TIMEOUT) {
             auto curSnap = scanner.snapshot();
             double curTime = qpc_now_ms();
             double dtSec = (curTime - prevTime) / 1000.0;
@@ -2375,9 +2434,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
     });
 
-    if (silentMode) {
-        while (!g_stop.load()) Sleep(500);
-    } else {
+    TrayContext ctx{};
+    HWND hwnd = nullptr;
+    if (!silentMode) {
         // Hidden top-level window (NOT HWND_MESSAGE) so we receive TaskbarCreated broadcasts!
         g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         WNDCLASSEXW wc{};
@@ -2387,15 +2446,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         wc.lpszClassName = TRAY_WND_CLASS;
         RegisterClassExW(&wc);
 
-        HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, APP_NAME, WS_POPUP,
-                                    0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+        hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, APP_NAME, WS_POPUP,
+                              0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    }
 
-        TrayContext ctx{};
+    if (hwnd) {
         ctx.cfg = &cfg;
         ctx.topo = topo;
         ctx.compMon = &compMon;
         ctx.engine = &engine;
         ctx.hwnd = hwnd;
+        ctx.shutdownRequest = shutdownRequest.get();
         ctx.iconGreen  = create_status_icon(RGB(46, 204, 113));
         ctx.iconYellow = create_status_icon(RGB(241, 196, 15));
         ctx.iconRed    = create_status_icon(RGB(231, 76, 60));
@@ -2412,13 +2473,30 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         register_tray_icon_with_retry();
 
         SetTimer(hwnd, 1, 2000, nullptr);
+    }
 
-        MSG msg{};
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    for (;;) {
+        HANDLE request = shutdownRequest.get();
+        const DWORD wake = hwnd
+            ? MsgWaitForMultipleObjectsEx(1, &request, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            : WaitForSingleObject(request, INFINITE);
+        if (wake == WAIT_OBJECT_0 + 1) {
+            MSG msg{};
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) SetEvent(request);
+                else {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            continue;
         }
+        if (engine.set_paused(true)) break;
+        ResetEvent(request);
+    }
+    SetEvent(stopWorker.get());
 
+    if (hwnd) {
         KillTimer(hwnd, 1);
         Shell_NotifyIconW(NIM_DELETE, &ctx.nid);
         DestroyIcon(ctx.iconGreen);
@@ -2429,10 +2507,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_tray = nullptr;
     }
 
-    g_stop.store(true);
     if (guardThread.joinable()) guardThread.join();
     compMon.stop();
-    engine.reset_all_affinities_on_exit();
-    if (hMutex) CloseHandle(hMutex);
     return 0;
 }

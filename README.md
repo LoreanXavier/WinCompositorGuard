@@ -97,6 +97,8 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 `WinCompositorGuard.exe` makes **zero background network requests** and has **no silent self-updater**. An elevated binary should never download and execute remote code on its own. Clicking **Check for Updates** in the tray menu performs a single read-only check against GitHub Releases and offers to open the release page in your browser. To update, either download a new release manually, re-run `install.ps1`, or build from source.
 
+`--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes. Setup stops with exit code 2 if the active instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. A legacy instance such as 1.0.1 did not save original affinity masks. Disable the **WinCompositorGuard** task in Task Scheduler and reboot before upgrading from a running legacy release. Reboot before starting the guard again after a forced stop, since affinity changes can outlive the daemon.
+
 ### CLI flags
 
 You can inspect live metrics or control the daemon from any terminal:
@@ -134,9 +136,9 @@ extra_hook_protected =
 
 - **No DLL injection, no hooks, no kernel drivers.** Everything runs in user mode using standard documented Win32/NT APIs (`SetProcessAffinityMask`, `SetThreadPriority`, `SetPriorityClass`, `SetProcessInformation`) plus `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`. It never reads or writes another process's memory.
 - **Anti-cheat compatibility.** Protected anti-cheat processes (EasyAntiCheat, Vanguard, BattlEye, Ricochet) return `ERROR_ACCESS_DENIED` to `OpenProcess(PROCESS_SET_INFORMATION)`. `WinCompositorGuard` caches denied PIDs on the first failure and skips them for the rest of their lifetime.
-- **Clean exit.** Pausing or exiting from the tray restores every modified process back to its original affinity mask.
+- **Clean exit.** Pausing or exiting restores the original affinity of each live process whose mask the guard changed and still owns. Workload isolation only removes CPUs from the process's existing mask. If a separate tool changes the mask, the guard leaves that mask in place on Pause or Exit.
 - **What it cannot fix.** If a game runs inside a protected anti-cheat wrapper that blocks affinity changes, its CPU threads cannot be pulled off the last core; `dwm.exe` still gets `REALTIME` GPU priority, runaway `Priority 15` background threads are still demoted, and non-protected background apps (capture, browsers, compilers, AI) are still isolated.
-- **Gaming & CPU trade-off.** In games on 8+ core CPUs (and dual-CCD X3D chips, where 100% of V-Cache cores stay untouched), average FPS impact is typically ~0-3% while 1% lows and frame pacing often improve because DWM and background apps stop contending with game threads. Reserving 1 physical core does remove 1 core from 100%-all-core workloads (Cinebench, Blender, shader compilation, or rare all-core games on 6-core chips); use **Pause** in the tray menu to restore full affinity immediately, or set `prefer_e_core = 1` on Intel/AMD hybrid CPUs.
+- **Gaming & CPU trade-off.** In games on 8+ core CPUs (and dual-CCD X3D chips, where 100% of V-Cache cores stay untouched), average FPS impact is typically ~0-3% while 1% lows and frame pacing often improve because DWM and background apps stop contending with game threads. Reserving 1 physical core does remove 1 core from 100%-all-core workloads (Cinebench, Blender, shader compilation, or rare all-core games on 6-core chips); use **Pause** in the tray menu to restore the prior affinity, or set `prefer_e_core = 1` on Intel/AMD hybrid CPUs.
 
 ## Building from source
 
