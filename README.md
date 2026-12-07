@@ -99,7 +99,11 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 The one-line installer and direct tray install require a protected release with a stable numeric tag newer than **v1.1.0**, `WinCompositorGuard.exe`, and `SHA256SUMS.txt`. Until that release is published, build this source with MSVC. Before tagging the first protected release, update both app version constants in `src/main.cpp` to match the release tag.
 
-Use the protected installer or a trusted MSVC build to migrate from **v1.1.0 or earlier**. Setup disables both task names and removes the legacy registration before requesting shutdown. This prevents a queued v1.1.0 launch from starting after the handoff. Setup uses the cooperative shutdown channel for v1.1.0 tray and silent instances. For v1.0.2 and earlier, setup can request a clean exit from a legacy tray running as the same elevated user, with the original executable name. If setup cannot confirm the handoff, disable **WinCompositorGuard** if it is still registered, reboot, then retry. Setup retires any previous protected registration before staging the new executable. Use the same handoff with `--uninstall` to retire either registration.
+Use the protected installer or a trusted MSVC build to migrate from **v1.1.0 or earlier**. Setup disables both task names and removes the legacy registration before requesting shutdown. This prevents a queued v1.1.0 launch from starting after the handoff. Setup uses the cooperative shutdown channel for v1.1.0 tray and silent instances.
+
+**If v1.0.2 or earlier is running, plan for a reboot.** Setup asks a matching legacy tray to exit. Even on normal exit those releases leave their mutex abandoned, so setup returns code 3. A silent instance or a tray that setup cannot identify returns code 2. In either case, disable **WinCompositorGuard** in Task Scheduler if it is still registered, reboot, then rerun setup.
+
+Setup retires any previous protected registration before staging the new executable. Use the same handoff with `--uninstall` to retire either registration.
 
 The protected task runs the Program Files executable with that directory as its working directory. Administrators and SYSTEM control the installed files and task. Per-user configuration stays in `%LOCALAPPDATA%\WinCompositorGuard`. Setup leaves legacy files there for the account owner to remove after migration. Diagnostic logs stay in memory.
 
