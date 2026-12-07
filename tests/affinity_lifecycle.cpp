@@ -215,6 +215,15 @@ void test_observe_dwm() {
     }
     {
         AutoHealTest test;
+        const double beforePauseMs = qpc_now_ms() - 1.0;
+        check(test.engine.set_paused(true) && test.engine.set_paused(false), "pause and resume during a probe");
+        test.observe(beforePauseMs);
+        test.observe();
+        test.expect_no_recovery("a probe started before pause contributed to auto-heal after resume");
+        test.expect_restart();
+    }
+    {
+        AutoHealTest test;
         // A probe that started before the manual restart arrives after it.
         const double oldStartMs = qpc_now_ms() - 1.0;
         // Temporarily remove the only candidate so manual recovery can't end the test.
