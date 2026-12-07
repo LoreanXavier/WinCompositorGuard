@@ -42,7 +42,7 @@ if ($p.ExitCode -ne 0) {
         2 { throw "Setup found a running instance without a compatible shutdown channel. Disable the WinCompositorGuard task in Task Scheduler, reboot, then run this installer again." }
         3 { throw "The previous instance stopped before completing the handoff. Reboot before retrying setup." }
         4 { throw "Setup could not obtain maintenance access or confirm shutdown. Wait for other maintenance to finish, close any WinCompositorGuard menus or dialogs, exit from the tray if available, then retry." }
-        5 { throw "Setup could not copy the executable. Check access to %LOCALAPPDATA%\WinCompositorGuard and retry." }
+        5 { throw "Setup could not copy the executable. Check access to %ProgramFiles%\WinCompositorGuard and retry." }
         6 { throw "Setup could not register the WinCompositorGuard logon task. Check Task Scheduler and retry." }
         7 { throw "Setup registered the logon task but could not confirm launch. Try starting the WinCompositorGuard task in Task Scheduler." }
     }

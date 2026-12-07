@@ -47,7 +47,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.1.0
+// WinCompositorGuard v1.1.1
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -61,8 +61,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.0";
-inline constexpr const char*    APP_VERSION_A    = "1.1.0";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.1";
+inline constexpr const char*    APP_VERSION_A    = "1.1.1";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -230,6 +230,16 @@ static std::wstring get_appdata_dir() {
         return dir;
     }
     return L".";
+}
+
+static std::wstring get_install_dir() {
+    wchar_t path[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, path))) {
+        std::wstring dir = std::wstring(path) + L"\\WinCompositorGuard";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir;
+    }
+    return get_appdata_dir();
 }
 
 static bool enable_privilege(const wchar_t* privName) {
@@ -955,7 +965,7 @@ static bool launch_detached(const std::wstring& exePath, const std::wstring& arg
 enum class TaskInstall { Ready, CopyFailed, RegistrationFailed };
 
 static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstring* outInstalledExe = nullptr) {
-    std::wstring targetDir = get_appdata_dir();
+    std::wstring targetDir = get_install_dir();
     std::wstring targetExe = targetDir + L"\\WinCompositorGuard.exe";
     if (to_lower(exePath) != to_lower(targetExe)) {
         if (!copy_file_with_retry(exePath, targetExe)) {
@@ -963,6 +973,13 @@ static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstr
         }
     }
     if (outInstalledExe) *outInstalledExe = targetExe;
+
+    // Clean up any legacy executable left in %LOCALAPPDATA%\WinCompositorGuard (keeps config.ini intact)
+    std::wstring legacyExe = get_appdata_dir() + L"\\WinCompositorGuard.exe";
+    if (to_lower(legacyExe) != to_lower(targetExe) && to_lower(legacyExe) != to_lower(exePath)) {
+        DeleteFileW(legacyExe.c_str());
+        DeleteFileW((legacyExe + L".old").c_str());
+    }
 
     // Build DOMAIN\Username for Task Scheduler XML (required by schtasks /XML)
     wchar_t userBuf[256]{};
@@ -972,7 +989,9 @@ static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstr
     DWORD domLen = GetEnvironmentVariableW(L"USERDOMAIN", domBuf, 256);
     std::wstring fullUser = (domLen > 0) ? (std::wstring(domBuf) + L"\\" + userBuf) : std::wstring(userBuf);
 
-    // Windows Task Scheduler strictly requires UTF-16LE with BOM for XML import
+    // Windows Task Scheduler strictly requires UTF-16LE with BOM for XML import.
+    // Use Parallel policy because DaemonRegistration enforces single-instance cleanly;
+    // IgnoreNew could suppress a relaunch while the predecessor finishes exiting.
     std::wstring xml =
         L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
         L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
@@ -990,7 +1009,7 @@ static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstr
         L"    </Principal>\r\n"
         L"  </Principals>\r\n"
         L"  <Settings>\r\n"
-        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>\r\n"
         L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
         L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
         L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
@@ -2351,10 +2370,10 @@ static bool http_download_to_file(const std::wstring& url, const std::wstring& d
     return ok;
 }
 
-static std::string compute_file_sha256_hex(const std::wstring& path) {
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return {};
+static std::string compute_handle_sha256_hex(HANDLE hFile) {
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(hFile, zero, nullptr, FILE_BEGIN)) return {};
 
     BCRYPT_ALG_HANDLE hAlg = nullptr;
     BCRYPT_HASH_HANDLE hHash = nullptr;
@@ -2384,7 +2403,6 @@ static std::string compute_file_sha256_hex(const std::wstring& path) {
         }
         BCryptCloseAlgorithmProvider(hAlg, 0);
     }
-    CloseHandle(hFile);
     return hexOut;
 }
 
@@ -2558,8 +2576,24 @@ static void run_manual_update_flow() {
             return;
         }
 
-        std::string actualSha = compute_file_sha256_hex(tempExe);
+        // Open read-only with FILE_SHARE_READ (no write/delete sharing) and reject reparse points
+        // so the verified binary cannot be swapped between SHA256 verification and launch.
+        HANDLE hLocked = CreateFileW(tempExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (hLocked == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(hLocked, &fi) ||
+            (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+            if (hLocked != INVALID_HANDLE_VALUE) CloseHandle(hLocked);
+            DeleteFileW(tempExe.c_str());
+            MessageBoxW(nullptr, L"Could not lock downloaded release binary for verification. Update aborted.",
+                        APP_NAME, MB_OK | MB_ICONERROR);
+            return;
+        }
+        UniqueHandle lockedImage(hLocked, CloseHandle);
+
+        std::string actualSha = compute_handle_sha256_hex(lockedImage.get());
         if (actualSha.empty() || actualSha != expectedSha) {
+            lockedImage.reset();
             DeleteFileW(tempExe.c_str());
             MessageBoxW(nullptr, L"SHA256 verification failed! The downloaded file was deleted and will not be executed.",
                         APP_NAME, MB_OK | MB_ICONERROR);
@@ -2567,17 +2601,21 @@ static void run_manual_update_flow() {
         }
 
         if (g_stop.load()) {
+            lockedImage.reset();
             DeleteFileW(tempExe.c_str());
             return;
         }
 
-        // Launch the verified installer detached; it uses the cooperative shutdown
-        // channel to stop this instance cleanly, copy itself into place, and relaunch.
+        // Launch the verified installer detached while keeping the read-only image handle open
+        // until the child starts (or this daemon exits during the cooperative shutdown handoff).
         if (!launch_detached(tempExe, L"--install")) {
+            lockedImage.reset();
             DeleteFileW(tempExe.c_str());
             MessageBoxW(nullptr, L"Downloaded and verified the update, but could not launch the installer.",
                         APP_NAME, MB_OK | MB_ICONERROR);
+            return;
         }
+        Sleep(2000);
     }).detach();
 }
 
@@ -3013,7 +3051,7 @@ static void print_help() {
         << "  --monitor            Open live read-only telemetry console (works alongside daemon)\n"
         << "  --once               Print one live diagnostic snapshot and exit\n\n"
         << "One-Click Setup:\n"
-        << "  --install            Copy to %LOCALAPPDATA%, register zero-UAC logon task, fix MMCSS, and start\n"
+        << "  --install            Copy to %ProgramFiles%\\WinCompositorGuard, register zero-UAC logon task, fix MMCSS, and start\n"
         << "  --uninstall          Stop daemon and remove Windows logon task\n"
         << "  --heal-dwm           Perform clean dwm.exe restart (~300ms) and exit\n"
         << "  --no-auto-heal       Disable automatic DWM stall restart\n"
@@ -3076,7 +3114,7 @@ static int report_one_shot(OneShot command, DWORD status) {
                          "Wait for other maintenance to finish, close any tray menus or dialogs, then retry.\n";
             break;
         case INSTALL_COPY_FAILED:
-            std::cerr << "Could not copy the executable to %LOCALAPPDATA%\\WinCompositorGuard. "
+            std::cerr << "Could not copy the executable to %ProgramFiles%\\WinCompositorGuard. "
                          "Check access to the install folder and retry.\n";
             break;
         case TASK_REGISTRATION_FAILED:

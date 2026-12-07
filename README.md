@@ -81,7 +81,7 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
 
 ### Option 1: One-line install (recommended)
 
-Run in PowerShell. This downloads the latest release binary into `%LOCALAPPDATA%\WinCompositorGuard`, checks its SHA256 hash, registers a zero-UAC interactive logon task, fixes `SystemResponsiveness` if it is set to `0`, and starts the tray daemon right away:
+Run in PowerShell. This downloads the latest release binary into `%ProgramFiles%\WinCompositorGuard`, checks its SHA256 hash, registers a zero-UAC interactive logon task, fixes `SystemResponsiveness` if it is set to `0`, and starts the tray daemon right away (user configuration stays in `%LOCALAPPDATA%\WinCompositorGuard\config.ini`):
 
 ```powershell
 irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
@@ -110,7 +110,7 @@ You can inspect live metrics or control the daemon from any terminal:
 ```powershell
 WinCompositorGuard.exe --monitor      # Open live read-only console dashboard alongside the running daemon
 WinCompositorGuard.exe --once         # Print one live diagnostic snapshot and exit
-WinCompositorGuard.exe --install      # Install to %LOCALAPPDATA%, register logon task, fix MMCSS, start
+WinCompositorGuard.exe --install      # Install to %ProgramFiles%\WinCompositorGuard, register logon task, fix MMCSS, start
 WinCompositorGuard.exe --uninstall    # Stop daemon and remove the Windows logon task
 WinCompositorGuard.exe --silent       # Run with no tray icon and no console window
 WinCompositorGuard.exe --heal-dwm     # Trigger one clean dwm.exe restart (~300 ms) and exit

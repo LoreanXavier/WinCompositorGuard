@@ -25,6 +25,7 @@ if (MINGW)
     target_link_options(WinCompositorGuard PRIVATE -municode -static -static-libgcc -static-libstdc++ -s)
 elseif (MSVC)
     target_compile_options(WinCompositorGuard PRIVATE /O2 /W4 /EHsc /MT)
+    target_link_options(WinCompositorGuard PRIVATE /DEPENDENTLOADFLAG:0x800)
 endif()
 
 include(CTest)
