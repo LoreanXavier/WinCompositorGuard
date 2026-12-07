@@ -16,6 +16,9 @@ set(wcg_windows_libraries
     user32
     ole32
     winhttp
+    oleaut32
+    taskschd
+    uuid
 )
 target_link_libraries(WinCompositorGuard PRIVATE ${wcg_windows_libraries})
 
@@ -24,6 +27,7 @@ if (MINGW)
     target_link_options(WinCompositorGuard PRIVATE -municode -static -static-libgcc -static-libstdc++ -s)
 elseif (MSVC)
     target_compile_options(WinCompositorGuard PRIVATE /O2 /W4 /EHsc /MT)
+    target_link_options(WinCompositorGuard PRIVATE /DEPENDENTLOADFLAG:0x800)
 endif()
 
 include(CTest)
@@ -37,4 +41,16 @@ if (BUILD_TESTING)
     target_link_libraries(session_local_autoheal_test PRIVATE ${wcg_windows_libraries})
     add_test(NAME session_local_autoheal COMMAND session_local_autoheal_test)
     set_tests_properties(session_local_autoheal PROPERTIES TIMEOUT 30)
+
+    add_executable(protected_install_test tests/protected_install.cpp)
+    target_compile_definitions(protected_install_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(protected_install_test PRIVATE ${wcg_windows_libraries})
+    add_test(NAME protected_install COMMAND protected_install_test)
+    set_tests_properties(protected_install PROPERTIES TIMEOUT 30)
+
+    find_program(WCG_PWSH pwsh)
+    if (WCG_PWSH)
+        add_test(NAME install_script COMMAND "${WCG_PWSH}" -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/install_script.ps1")
+        set_tests_properties(install_script PROPERTIES TIMEOUT 30)
+    endif()
 endif()

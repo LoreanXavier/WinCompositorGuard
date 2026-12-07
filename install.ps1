@@ -1,52 +1,127 @@
-# One-line idempotent installer / updater for WinCompositorGuard
-# A running release through v1.0.2 requires the reboot procedure described below.
+# One-line installer / updater for WinCompositorGuard.
+# See README.md for the disable-and-reboot procedure for releases through v1.0.2.
 # Usage:
 #   irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 
-$repo = "LoreanXavier/WinCompositorGuard"
-$tempExe = Join-Path $env:TEMP "WinCompositorGuard-setup.exe"
-
+$repo = 'LoreanXavier/WinCompositorGuard'
 Write-Host "Fetching latest release metadata from github.com/$repo..."
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "WinCompositorGuard-Installer" }
-$asset = $release.assets | Where-Object { $_.name -eq "WinCompositorGuard.exe" } | Select-Object -First 1
-if (-not $asset) {
-    throw "No WinCompositorGuard.exe asset found in release $($release.tag_name)."
+$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'WinCompositorGuard-Installer' }
+if ($release.tag_name -notmatch '^v?(\d+\.\d+\.\d+)$' -or [version]$Matches[1] -le [version]'1.0.2') {
+    throw "Release $($release.tag_name) predates the protected installer. Use a newer release or build the updated source."
 }
 
-Write-Host "Downloading WinCompositorGuard $($release.tag_name)..."
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempExe -UseBasicParsing
+$asset = $release.assets | Where-Object { $_.name -eq 'WinCompositorGuard.exe' } | Select-Object -First 1
+$sumAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+if (-not $asset -or -not $sumAsset) {
+    throw "Release $($release.tag_name) must contain WinCompositorGuard.exe and SHA256SUMS.txt."
+}
+$sumResponse = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing
+$sums = if ($sumResponse.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($sumResponse.Content) } else { [string]$sumResponse.Content }
+$hashes = [regex]::Matches($sums, '(?im)^([0-9a-f]{64})[ \t]+\*?WinCompositorGuard\.exe[ \t]*\r?$')
+if ($hashes.Count -ne 1) {
+    throw 'SHA256SUMS.txt must contain exactly one SHA256 for WinCompositorGuard.exe.'
+}
+$expected = $hashes[0].Groups[1].Value
 
-# Verify SHA256 against SHA256SUMS.txt before executing (handles PowerShell 5.1 byte[] Content)
-$sumAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-if ($sumAsset) {
-    $sumResp = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing
-    $sums = if ($sumResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($sumResp.Content) } else { [string]$sumResp.Content }
-    $matchLine = ($sums -split "`r?`n" | Where-Object { $_ -match "WinCompositorGuard\.exe" } | Select-Object -First 1)
-    if ($matchLine) {
-        $expected = ($matchLine -replace "\s+.*$", "").Trim().ToLower()
-        $actual = (Get-FileHash -Path $tempExe -Algorithm SHA256).Hash.ToLower()
-        if ($actual -ne $expected) {
-            Remove-Item -Force -ErrorAction SilentlyContinue $tempExe
-            throw "SHA256 mismatch: expected $expected, got $actual"
+# Hold each directory open without delete sharing and reject reparse points before
+# descending. Keep the executable open read-only from hashing to the end of setup.
+if (-not ('WinCompositorGuardSetup.Staging' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace WinCompositorGuardSetup {
+    public static class Staging {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string path, uint access, uint share,
+            IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind,
+            out ulong tag, uint size);
+
+        private static SafeFileHandle Pin(string path, uint access, uint share, uint flags, uint attributes) {
+            const uint OpenExisting = 3, OpenReparsePoint = 0x00200000;
+            SafeFileHandle handle = CreateFile(path, access, share, IntPtr.Zero, OpenExisting,
+                flags | OpenReparsePoint, IntPtr.Zero);
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            ulong tag;
+            // FileAttributeTagInfo has the attributes followed by the reparse tag.
+            if (GetFileInformationByHandleEx(handle, 9, out tag, 8) && (tag & 0x410) == attributes) {
+                return handle;
+            }
+            handle.Dispose();
+            throw new IOException("Setup needs a regular file or directory: " + path);
         }
-        Write-Host "SHA256 verified: $actual"
+
+        public static SafeFileHandle PinDirectory(string path) {
+            // FILE_LIST_DIRECTORY, share read/write, FILE_FLAG_BACKUP_SEMANTICS.
+            return Pin(path, 1, 3, 0x02000000, 0x10);
+        }
+
+        public static FileStream OpenImage(string path) {
+            // GENERIC_READ, share read only.
+            return new FileStream(Pin(path, 0x80000000, 1, 0, 0), FileAccess.Read);
+        }
     }
 }
-
-Write-Host "Installing elevated zero-UAC logon task and starting WinCompositorGuard..."
-$p = Start-Process -FilePath $tempExe -ArgumentList "--install" -Verb RunAs -Wait -PassThru
-Remove-Item -Force -ErrorAction SilentlyContinue $tempExe
-if ($p.ExitCode -ne 0) {
-    switch ($p.ExitCode) {
-        2 { throw "Setup found a running instance without a compatible shutdown channel. Disable the WinCompositorGuard task in Task Scheduler, reboot, then run this installer again." }
-        3 { throw "The previous instance stopped before completing the handoff. Reboot before retrying setup." }
-        4 { throw "Setup could not obtain maintenance access or confirm shutdown. Wait for other maintenance to finish, close any WinCompositorGuard menus or dialogs, exit from the tray if available, then retry." }
-        5 { throw "Setup could not copy the executable. Check access to %LOCALAPPDATA%\WinCompositorGuard and retry." }
-        6 { throw "Setup could not register the WinCompositorGuard logon task. Check Task Scheduler and retry." }
-        7 { throw "Setup registered the logon task but could not confirm launch. Try starting the WinCompositorGuard task in Task Scheduler." }
-    }
-    throw "WinCompositorGuard --install failed with exit code $($p.ExitCode)."
+"@
 }
 
-Write-Host "Done. WinCompositorGuard $($release.tag_name) is active in the system tray (check the ^ overflow menu if hidden) and will start automatically at logon."
+$staging = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+if ($staging.Root.Name -notmatch '^[A-Za-z]:\\$' -or [IO.DriveInfo]::new($staging.Root.Name).DriveType -ne 'Fixed') {
+    throw 'Setup needs a local temporary directory on a fixed drive.'
+}
+$directories = [Collections.Generic.Stack[string]]::new()
+for ($dir = $staging; $null -ne $dir; $dir = $dir.Parent) { $directories.Push($dir.FullName) }
+$pins = [Collections.Generic.List[IDisposable]]::new()
+$imageLock = $null
+$tempExe = Join-Path $staging.FullName ("WinCompositorGuard-setup-{0:N}.exe" -f [Guid]::NewGuid())
+$created = $false
+try {
+    foreach ($directory in $directories) {
+        $pins.Add([WinCompositorGuardSetup.Staging]::PinDirectory($directory))
+    }
+
+    Write-Host "Downloading WinCompositorGuard $($release.tag_name)..."
+    $download = Invoke-WebRequest -Uri $asset.browser_download_url -UseBasicParsing
+    $writer = [IO.File]::Open($tempExe, 'CreateNew', 'Write', 'None')
+    $created = $true
+    try {
+        $download.RawContentStream.CopyTo($writer)
+    } finally {
+        $writer.Dispose()
+    }
+
+    $imageLock = [WinCompositorGuardSetup.Staging]::OpenImage($tempExe)
+    $actual = (Get-FileHash -InputStream $imageLock -Algorithm SHA256).Hash
+    if ($actual -ne $expected) {
+        throw "SHA256 mismatch for WinCompositorGuard.exe. Expected $expected, got $actual."
+    }
+
+    Write-Host 'SHA256 verified. Installing the protected logon task...'
+    $p = Start-Process -FilePath $tempExe -WorkingDirectory ([Environment]::SystemDirectory) -ArgumentList '--install' -Verb RunAs -Wait -PassThru
+    if ($p.ExitCode -ne 0) {
+        switch ($p.ExitCode) {
+            2 { throw 'A release without a compatible shutdown channel is running. Disable the legacy WinCompositorGuard task in Task Scheduler, reboot, then retry.' }
+            3 { throw 'The previous instance stopped before completing the handoff. Reboot before retrying setup.' }
+            4 { throw 'Setup could not obtain maintenance access or confirm shutdown. Wait for other maintenance to finish, close any WinCompositorGuard menus or dialogs, then retry.' }
+            5 { throw 'Setup could not stage the executable. Check the source and the protected WinCompositorGuard folder in Program Files, then retry.' }
+            6 { throw 'Setup could not register the protected logon task. Check Task Scheduler and retry.' }
+            7 { throw 'Setup registered the logon task but Task Scheduler did not accept the launch request. Try starting WinCompositorGuard Protected in Task Scheduler.' }
+            9 { throw 'Setup could not disable the existing logon tasks. Check Task Scheduler and retry.' }
+        }
+        throw "WinCompositorGuard --install failed with exit code $($p.ExitCode)."
+    }
+} finally {
+    if ($imageLock) { $imageLock.Dispose() }
+    if ($created) {
+        try { [IO.File]::Delete($tempExe) } catch { Write-Verbose $_ }
+    }
+    foreach ($pin in $pins) { $pin.Dispose() }
+}
+
+Write-Host "Done. WinCompositorGuard $($release.tag_name) is installed. Task Scheduler accepted the launch request and will start it automatically at logon."

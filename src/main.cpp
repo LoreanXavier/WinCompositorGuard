@@ -15,6 +15,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <winhttp.h>
+#include <winsafer.h>
+
+#include "protected_install.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,8 +28,6 @@
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -58,7 +59,6 @@
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
 inline constexpr const wchar_t* APP_VERSION_W    = L"1.0.2";
 inline constexpr const char*    APP_VERSION_A    = "1.0.2";
-inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
 using UniqueHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
@@ -212,19 +212,60 @@ static std::wstring utf8_to_wide(const std::string& s) {
 
 static std::wstring get_self_exe_path() {
     wchar_t buf[MAX_PATH * 2]{};
-    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(wchar_t)));
-    return std::wstring(buf, n);
+    const DWORD capacity = static_cast<DWORD>(sizeof(buf) / sizeof(wchar_t));
+    const DWORD length = GetModuleFileNameW(nullptr, buf, capacity);
+    return length < capacity ? std::wstring(buf, length) : std::wstring{};
 }
 
-static std::wstring get_appdata_dir() {
-    wchar_t path[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, path))) {
-        std::wstring dir = std::wstring(path) + L"\\WinCompositorGuard";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        return dir;
+static UniqueHandle limited_user_token() {
+    HANDLE processToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &processToken)) {
+        return UniqueHandle(nullptr, CloseHandle);
     }
-    return L".";
+    const UniqueHandle token(processToken, CloseHandle);
+    TOKEN_ELEVATION_TYPE elevation{};
+    DWORD size = 0;
+    if (GetTokenInformation(token.get(), TokenElevationType, &elevation, sizeof(elevation), &size) &&
+        elevation == TokenElevationTypeFull) {
+        TOKEN_LINKED_TOKEN linked{};
+        if (GetTokenInformation(token.get(), TokenLinkedToken, &linked, sizeof(linked), &size)) {
+            return UniqueHandle(linked.LinkedToken, CloseHandle);
+        }
+    }
+
+    // Accounts without a split token can still access their profile with normal-user rights.
+    SAFER_LEVEL_HANDLE level = nullptr;
+    if (!SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, nullptr)) {
+        return UniqueHandle(nullptr, CloseHandle);
+    }
+    HANDLE restricted = nullptr;
+    SaferComputeTokenFromLevel(level, token.get(), &restricted, 0, nullptr);
+    SaferCloseLevel(level);
+    return UniqueHandle(restricted, CloseHandle);
 }
+
+class ProfileAccess {
+public:
+    explicit ProfileAccess(bool elevated) {
+        if (!elevated) {
+            active_ = true;
+        } else {
+            const auto limited = limited_user_token();
+            active_ = limited && ImpersonateLoggedOnUser(limited.get());
+            impersonating_ = active_;
+        }
+    }
+    ProfileAccess(const ProfileAccess&) = delete;
+    ProfileAccess& operator=(const ProfileAccess&) = delete;
+    ~ProfileAccess() {
+        // Never continue privileged work if we fail to leave impersonation.
+        if (impersonating_ && !RevertToSelf()) std::terminate();
+    }
+    explicit operator bool() const { return active_; }
+private:
+    bool active_ = false;
+    bool impersonating_ = false;
+};
 
 static bool enable_privilege(const wchar_t* privName) {
     HANDLE hToken = nullptr;
@@ -266,25 +307,6 @@ static double qpc_now_ms() {
     LARGE_INTEGER c{};
     QueryPerformanceCounter(&c);
     return static_cast<double>(c.QuadPart) * invFreqMs;
-}
-
-static int run_hidden_command(const std::wstring& cmdLine) {
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    std::wstring mutableCmd = cmdLine;
-    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, 15000);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int)code;
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +618,11 @@ struct GuardConfig {
 };
 
 static std::wstring get_config_path() {
-    return get_appdata_dir() + L"\\config.ini";
+    wchar_t path[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, path))) return {};
+    const std::wstring dir = std::wstring(path) + L"\\WinCompositorGuard";
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return {};
+    return dir + L"\\config.ini";
 }
 
 static void parse_csv_into(const std::wstring& val, std::unordered_set<std::wstring>& dst) {
@@ -609,36 +635,50 @@ static void parse_csv_into(const std::wstring& val, std::unordered_set<std::wstr
 }
 
 static void write_default_config_if_missing(const std::wstring& path) {
-    DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES) return;
-    std::ofstream f{std::filesystem::path(path)};
-    if (!f) return;
-    f << "# WinCompositorGuard configuration\n"
-      << "# Restart WinCompositorGuard or toggle from the tray menu after editing.\n\n"
-      << "isolate_interactive_core = 1\n"
-      << "prefer_e_core = 0\n"
-      << "auto_heal_dwm = 1\n"
-      << "dwm_heal_seconds = 12\n"
-      << "neutralize_runaway_prio15 = 1\n"
-      << "enforce_gpu_priorities = 1\n"
-      << "protect_shell_and_hooks = 1\n"
-      << "throttle_compilers = 1\n"
-      << "auto_isolate_cpu_pct = 12\n"
-      << "auto_isolate_private_mb = 512\n"
-      << "runaway_thread_cpu_pct = 65\n"
-      << "# Comma-separated process names to never modify (e.g. obs64.exe,ableton.exe)\n"
-      << "excluded_processes =\n"
-      << "# Extra processes to cap at BELOW_NORMAL WDDM GPU priority when unfocused\n"
-      << "extra_low_gpu_processes =\n"
-      << "# Extra processes with global keyboard/mouse hooks to protect from Idle demotion\n"
-      << "extra_hook_protected =\n";
+    if (path.empty()) return;
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    const UniqueHandle file(handle, CloseHandle);
+    constexpr char defaults[] =
+        "# WinCompositorGuard configuration\n"
+        "# Restart WinCompositorGuard or toggle from the tray menu after editing.\n\n"
+        "isolate_interactive_core = 1\n"
+        "prefer_e_core = 0\n"
+        "auto_heal_dwm = 1\n"
+        "dwm_heal_seconds = 12\n"
+        "neutralize_runaway_prio15 = 1\n"
+        "enforce_gpu_priorities = 1\n"
+        "protect_shell_and_hooks = 1\n"
+        "throttle_compilers = 1\n"
+        "auto_isolate_cpu_pct = 12\n"
+        "auto_isolate_private_mb = 512\n"
+        "runaway_thread_cpu_pct = 65\n"
+        "# Comma-separated process names to never modify (e.g. obs64.exe,ableton.exe)\n"
+        "excluded_processes =\n"
+        "# Extra processes to cap at BELOW_NORMAL WDDM GPU priority when unfocused\n"
+        "extra_low_gpu_processes =\n"
+        "# Extra processes with global keyboard/mouse hooks to protect from Idle demotion\n"
+        "extra_hook_protected =\n";
+    DWORD written = 0;
+    WriteFile(file.get(), defaults, sizeof(defaults) - 1, &written, nullptr);
 }
 
-static void load_config_file(GuardConfig& cfg) {
+static void load_config_file(GuardConfig& cfg, bool elevated) {
+    const ProfileAccess profile(elevated);
+    if (!profile) return;
     std::wstring path = get_config_path();
+    if (path.empty()) return;
     write_default_config_if_missing(path);
-    std::ifstream f{std::filesystem::path(path)};
-    if (!f) return;
+    const auto config = protected_install::open_file(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    if (!config || !protected_install::ordinary_object(config.get(), false)) return;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(config.get(), &size) || size.QuadPart > 1024 * 1024) return;
+    std::string contents(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    if (!ReadFile(config.get(), contents.data(), static_cast<DWORD>(contents.size()), &read, nullptr)) return;
+    contents.resize(read);
+    std::istringstream f(contents);
     std::string line;
     while (std::getline(f, line)) {
         std::wstring wl = trim_w(utf8_to_wide(line));
@@ -673,38 +713,54 @@ static void load_config_file(GuardConfig& cfg) {
     }
 }
 
+static void open_user_config() {
+    const bool elevated = is_running_elevated();
+    std::wstring config;
+    {
+        const ProfileAccess profile(elevated);
+        if (!profile) return;
+        config = get_config_path();
+        write_default_config_if_missing(config);
+    }
+    if (config.empty()) return;
+    if (!elevated) {
+        ShellExecuteW(nullptr, L"open", config.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    const auto token = limited_user_token();
+    wchar_t system[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!token || !length || length >= MAX_PATH) return;
+    const std::wstring editor = std::wstring(system) + L"\\notepad.exe";
+    std::wstring command = L"\"" + editor + L"\" \"" + config + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessWithTokenW(token.get(), 0, editor.c_str(), command.data(), 0, nullptr, system,
+                                &startup, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scheduled Task & MMCSS Helpers (Built-in One-Click Install/Uninstall)
 // ---------------------------------------------------------------------------
 
 static bool is_autostart_installed() {
-    return run_hidden_command(L"schtasks.exe /Query /TN \"WinCompositorGuard\"") == 0;
+    protected_install::Scheduler scheduler;
+    return scheduler.enabled(protected_install::taskName) || scheduler.enabled(protected_install::legacyTask);
 }
 
-static std::wstring xml_escape_w(const std::wstring& s) {
-    std::wstring out;
-    out.reserve(s.size());
-    for (wchar_t c : s) {
-        if (c == L'&') out += L"&amp;";
-        else if (c == L'<') out += L"&lt;";
-        else if (c == L'>') out += L"&gt;";
-        else if (c == L'"') out += L"&quot;";
-        else out += c;
+static bool scheduled_start_allowed() {
+    const protected_install::Target target(protected_install::program_files(), false);
+    const auto self = get_self_exe_path();
+    if (target.image.empty() || CompareStringOrdinal(target.image.c_str(), -1, self.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        return false;
     }
-    return out;
-}
-
-static bool write_utf16le_file(const std::wstring& path, const std::wstring& content) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const uint16_t bom = 0xFEFF;
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, &bom, sizeof(bom), &written, nullptr);
-    if (ok && !content.empty()) {
-        ok = WriteFile(h, content.data(), (DWORD)(content.size() * sizeof(wchar_t)), &written, nullptr);
-    }
-    CloseHandle(h);
-    return ok != FALSE;
+    const auto image = target.open_image();
+    return protected_install::Target::valid_image(image.get()) &&
+           protected_install::Scheduler{}.enabled(protected_install::taskName);
 }
 
 class NamedMutex {
@@ -732,7 +788,7 @@ private:
     bool owned_ = false;
 };
 
-enum class MaintenanceAccess { Ready = 0, NoShutdownChannel = 2, UncleanShutdown = 3, Unavailable = 4 };
+enum class MaintenanceAccess { Ready = 0, NoShutdownChannel = 2, UncleanShutdown = 3, Unavailable = 4, TaskDisableFailed = 9 };
 
 struct LifecycleNames {
     const wchar_t* maintenance = L"Global\\WinCompositorGuard_Maintenance_v2";
@@ -797,9 +853,10 @@ private:
 
 // Keep maintenance serialized through shutdown and task/file changes. Startup
 // takes the same gate, but daemon teardown only takes the publication mutex.
+template <class Prepare = bool (*)()>
 static MaintenanceAccess acquire_daemon_for_maintenance(
         NamedMutex& maintenance, NamedMutex& daemon, const LifecycleNames& names = {},
-        DWORD timeoutMs = MAINTENANCE_WAIT_MS) {
+        DWORD timeoutMs = MAINTENANCE_WAIT_MS, Prepare prepare = [] { return true; }) {
     const auto started = GetTickCount64();
     const auto remaining = [&] {
         const auto elapsed = GetTickCount64() - started;
@@ -808,6 +865,7 @@ static MaintenanceAccess acquire_daemon_for_maintenance(
     const DWORD gate = maintenance.acquire(timeoutMs);
     if (gate == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
     if (gate != WAIT_OBJECT_0) return MaintenanceAccess::Unavailable;
+    if (!prepare()) return MaintenanceAccess::TaskDisableFailed;
     {
         NamedMutex publication(names.publication);
         const DWORD published = publication.acquire(std::min(PUBLICATION_WAIT_MS, remaining()));
@@ -835,126 +893,36 @@ static MaintenanceAccess acquire_daemon_for_maintenance(
     return MaintenanceAccess::Unavailable;
 }
 
-static bool copy_file_with_retry(const std::wstring& src, const std::wstring& dst) {
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) return true;
-        // If destination is briefly locked, try renaming it to .old first
-        std::wstring oldDst = dst + L".old";
-        DeleteFileW(oldDst.c_str());
-        MoveFileExW(dst.c_str(), oldDst.c_str(), MOVEFILE_REPLACE_EXISTING);
-        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) return true;
-        Sleep(250);
-    }
-    return false;
-}
-
-static bool launch_detached(const std::wstring& exePath, const std::wstring& args) {
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + exePath + L"\" " + args;
-    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
-    BOOL ok = CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                             flags, nullptr, nullptr, &si, &pi);
-    if (!ok) {
-        ok = CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
-    }
-    if (!ok) return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
-enum class TaskInstall { Ready, CopyFailed, RegistrationFailed };
-
-static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstring* outInstalledExe = nullptr) {
-    std::wstring targetDir = get_appdata_dir();
-    std::wstring targetExe = targetDir + L"\\WinCompositorGuard.exe";
-    if (to_lower(exePath) != to_lower(targetExe)) {
-        if (!copy_file_with_retry(exePath, targetExe)) {
-            return TaskInstall::CopyFailed;
-        }
-    }
-    if (outInstalledExe) *outInstalledExe = targetExe;
-
-    // Build DOMAIN\Username for Task Scheduler XML (required by schtasks /XML)
-    wchar_t userBuf[256]{};
-    DWORD userLen = 256;
-    GetUserNameW(userBuf, &userLen);
-    wchar_t domBuf[256]{};
-    DWORD domLen = GetEnvironmentVariableW(L"USERDOMAIN", domBuf, 256);
-    std::wstring fullUser = (domLen > 0) ? (std::wstring(domBuf) + L"\\" + userBuf) : std::wstring(userBuf);
-
-    // Windows Task Scheduler strictly requires UTF-16LE with BOM for XML import
-    std::wstring xml =
-        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
-        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
-        L"  <Triggers>\r\n"
-        L"    <LogonTrigger>\r\n"
-        L"      <Enabled>true</Enabled>\r\n"
-        L"      <UserId>" + xml_escape_w(fullUser) + L"</UserId>\r\n"
-        L"    </LogonTrigger>\r\n"
-        L"  </Triggers>\r\n"
-        L"  <Principals>\r\n"
-        L"    <Principal id=\"Author\">\r\n"
-        L"      <UserId>" + xml_escape_w(fullUser) + L"</UserId>\r\n"
-        L"      <LogonType>InteractiveToken</LogonType>\r\n"
-        L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
-        L"    </Principal>\r\n"
-        L"  </Principals>\r\n"
-        L"  <Settings>\r\n"
-        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
-        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
-        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
-        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
-        L"    <Priority>5</Priority>\r\n"
-        L"    <RestartOnFailure>\r\n"
-        L"      <Interval>PT1M</Interval>\r\n"
-        L"      <Count>3</Count>\r\n"
-        L"    </RestartOnFailure>\r\n"
-        L"  </Settings>\r\n"
-        L"  <Actions Context=\"Author\">\r\n"
-        L"    <Exec>\r\n"
-        L"      <Command>" + xml_escape_w(targetExe) + L"</Command>\r\n"
-        L"      <Arguments>--tray --scheduled</Arguments>\r\n"
-        L"    </Exec>\r\n"
-        L"  </Actions>\r\n"
-        L"</Task>\r\n";
-
-    std::wstring xmlPath = targetDir + L"\\task.xml";
-    int rc = -1;
-    if (write_utf16le_file(xmlPath, xml)) {
-        rc = run_hidden_command(L"schtasks.exe /Create /TN \"WinCompositorGuard\" /XML \"" + xmlPath + L"\" /F");
-        DeleteFileW(xmlPath.c_str());
-    }
-    if (rc != 0) {
-        // Fallback: direct schtasks CLI if XML import fails on a non-standard domain/account
-        std::wstring fallback = L"schtasks.exe /Create /TN \"WinCompositorGuard\" /TR \"\\\"" +
-                                targetExe + L"\\\" --tray --scheduled\" /SC ONLOGON /RL HIGHEST /F";
-        rc = run_hidden_command(fallback);
-    }
-    return rc == 0 ? TaskInstall::Ready : TaskInstall::RegistrationFailed;
-}
-
-static bool uninstall_autostart_task() {
-    return run_hidden_command(L"schtasks.exe /Delete /TN \"WinCompositorGuard\" /F") == 0;
+static protected_install::Result install_autostart_task(const protected_install::Scheduler& scheduler,
+                                                       const protected_install::Source& source) {
+    std::optional<protected_install::Target> target;
+    return protected_install::replace_task(scheduler,
+        [&] {
+            target.emplace(protected_install::program_files(), true);
+            return protected_install::stage_image(source, *target);
+        },
+        [&] { return scheduler.register_task(*target, protected_install::current_user_sid()); });
 }
 
 static const wchar_t* set_tray_autostart(bool enabled, const LifecycleNames& names = {},
                                        bool (*taskExists)() = is_autostart_installed) {
     NamedMutex maintenance(names.maintenance);
-    // The shutdown loop runs on this thread. Never wait for a maintenance
-    // caller that may already be waiting for this daemon to exit.
+    // This thread also handles shutdown. Never wait for a caller waiting for the daemon.
     if (maintenance.acquire(0) != WAIT_OBJECT_0) {
         return L"Another maintenance operation is active or did not finish. Retry Start with Windows.";
     }
-    if (enabled == taskExists()) return nullptr;
-    if (enabled && install_autostart_task(get_self_exe_path()) != TaskInstall::Ready) {
-        return L"Could not enable Start with Windows. Check Task Scheduler and access to the install folder.";
+    if (enabled && taskExists()) return nullptr;
+    const protected_install::Scheduler scheduler;
+    if (!protected_install::disable_tasks(scheduler)) {
+        return L"Could not disable the existing logon tasks. Check Task Scheduler and retry.";
     }
-    if (!enabled && !uninstall_autostart_task()) {
-        return L"Could not remove the WinCompositorGuard logon task. Check Task Scheduler and retry.";
+    if (enabled) {
+        const protected_install::Source source(get_self_exe_path());
+        if (install_autostart_task(scheduler, source) != protected_install::Result::Ready) {
+            return L"Could not enable Start with Windows. Check Task Scheduler and the Program Files install folder.";
+        }
+    } else if (!protected_install::remove_tasks(scheduler)) {
+        return L"Could not remove the WinCompositorGuard logon tasks. Check Task Scheduler and retry.";
     }
     return nullptr;
 }
@@ -2486,9 +2454,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_OPEN_CONFIG: {
-                    std::wstring cfgPath = get_config_path();
-                    write_default_config_if_missing(cfgPath);
-                    ShellExecuteW(nullptr, L"open", cfgPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    open_user_config();
                     break;
                 }
                 case ID_MENU_AUTOSTART: {
@@ -2570,7 +2536,7 @@ static void print_help() {
         << "  --monitor            Open live read-only telemetry console (works alongside daemon)\n"
         << "  --once               Print one live diagnostic snapshot and exit\n\n"
         << "One-Click Setup:\n"
-        << "  --install            Copy to %LOCALAPPDATA%, register zero-UAC logon task, fix MMCSS, and start\n"
+        << "  --install            Copy to Program Files, register zero-UAC logon task, fix MMCSS, and start\n"
         << "  --uninstall          Stop daemon and remove Windows logon task\n"
         << "  --heal-dwm           Perform clean dwm.exe restart (~300ms) and exit\n"
         << "  --no-auto-heal       Disable automatic DWM stall restart\n"
@@ -2633,16 +2599,19 @@ static int report_one_shot(OneShot command, DWORD status) {
                          "Wait for other maintenance to finish, close any tray menus or dialogs, then retry.\n";
             break;
         case INSTALL_COPY_FAILED:
-            std::cerr << "Could not copy the executable to %LOCALAPPDATA%\\WinCompositorGuard. "
-                         "Check access to the install folder and retry.\n";
+            std::cerr << "Could not stage an executable in the protected Program Files install folder. "
+                         "Check the source and install folder permissions, then retry.\n";
+            break;
+        case static_cast<DWORD>(MaintenanceAccess::TaskDisableFailed):
+            std::cerr << "Could not disable the existing WinCompositorGuard logon tasks. Check Task Scheduler and retry.\n";
             break;
         case TASK_REGISTRATION_FAILED:
             std::cerr << "Could not register the WinCompositorGuard logon task. "
                          "Check Task Scheduler and retry.\n";
             break;
         case INSTALLED_START_FAILED:
-            std::cerr << "The logon task was registered, but launch could not be confirmed. "
-                         "Try starting the WinCompositorGuard task in Task Scheduler.\n";
+            std::cerr << "The logon task was registered, but Task Scheduler did not accept the launch request. "
+                         "Try starting WinCompositorGuard Protected in Task Scheduler.\n";
             break;
         case static_cast<DWORD>(DwmRestart::NotFound):
             std::cerr << "Could not find a running Desktop Window Manager. Retry from an interactive Windows session.\n";
@@ -2659,25 +2628,23 @@ static int report_one_shot(OneShot command, DWORD status) {
     return static_cast<int>(status);
 }
 
-static DWORD run_setup(OneShot command) {
+static DWORD run_setup(OneShot command, const protected_install::Source* source) {
     const LifecycleNames names;
     NamedMutex maintenance(names.maintenance);
     NamedMutex daemon(names.daemon);
-    const auto access = acquire_daemon_for_maintenance(maintenance, daemon, names);
+    const protected_install::Scheduler scheduler;
+    const auto access = acquire_daemon_for_maintenance(maintenance, daemon, names, MAINTENANCE_WAIT_MS,
+        [&] { return protected_install::disable_tasks(scheduler); });
     if (access != MaintenanceAccess::Ready) return static_cast<DWORD>(access);
-    if (command == OneShot::Uninstall) return uninstall_autostart_task() ? 0 : 1;
+    if (command == OneShot::Uninstall) return protected_install::remove_tasks(scheduler) ? 0 : 1;
 
-    std::wstring installedExe;
-    const auto installed = install_autostart_task(get_self_exe_path(), &installedExe);
-    if (installed == TaskInstall::CopyFailed) return INSTALL_COPY_FAILED;
-    if (installed != TaskInstall::Ready) return TASK_REGISTRATION_FAILED;
+    const auto installed = install_autostart_task(scheduler, *source);
+    if (installed == protected_install::Result::CopyFailed) return INSTALL_COPY_FAILED;
+    if (installed != protected_install::Result::Ready) return TASK_REGISTRATION_FAILED;
     if (read_mmcss_responsiveness() == 0) fix_mmcss_responsiveness();
 
-    // Keep the maintenance gate until the launch request is issued. A scheduled
-    // start then takes the gate and checks that the task still exists.
-    // Prefer Task Scheduler so Start-Process -Wait won't follow the daemon.
-    if (run_hidden_command(L"schtasks.exe /Run /TN \"WinCompositorGuard\"") == 0) return 0;
-    return launch_detached(installedExe, L"--tray --scheduled") ? 0 : INSTALLED_START_FAILED;
+    // A scheduled start takes the same gate and checks the protected registration.
+    return scheduler.start() ? 0 : INSTALLED_START_FAILED;
 }
 
 // ---------------------------------------------------------------------------
@@ -2685,6 +2652,7 @@ static DWORD run_setup(OneShot command) {
 // ---------------------------------------------------------------------------
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
@@ -2730,6 +2698,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     else if (installMode) command = OneShot::Install;
     else if (healNowMode) command = OneShot::Heal;
 
+    if (scheduledStart && (!elevated || command != OneShot::None || cfg.monitorOnly)) return 1;
+
+    // Keep the source image and its path pinned through consent and the install.
+    std::optional<protected_install::Source> source;
+    if (command == OneShot::Install) {
+        source.emplace(get_self_exe_path());
+        if (!source->file) return report_one_shot(command, INSTALL_COPY_FAILED);
+    }
+
     if (!elevated && (command != OneShot::None || !cfg.monitorOnly)) {
         const auto self = get_self_exe_path();
         if (command == OneShot::None) {
@@ -2748,7 +2725,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         return 1;
     }
     if (command == OneShot::Uninstall || command == OneShot::Install) {
-        return report_one_shot(command, run_setup(command));
+        return report_one_shot(command, run_setup(command, source ? &*source : nullptr));
     }
 
     std::optional<NamedMutex> healGate;
@@ -2766,13 +2743,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     std::optional<DaemonRegistration> daemon;
     if (!cfg.monitorOnly && command == OneShot::None) {
         daemon.emplace();
-        const auto started = daemon->start(scheduledStart ? is_autostart_installed : nullptr);
+        const auto started = daemon->start(scheduledStart ? scheduled_start_allowed : nullptr);
         if (started != DaemonStart::Ready) return started == DaemonStart::Failed ? 1 : 0;
-        // Clean up any .old binary left over from a previous update.
-        DeleteFileW((get_self_exe_path() + L".old").c_str());
     }
 
-    load_config_file(cfg);
+    load_config_file(cfg, elevated);
     if (disableCoreIsolation) cfg.isolateInteractiveCore = false;
     if (autoHealOverride) cfg.autoHealDwm = *autoHealOverride;
 

@@ -81,7 +81,7 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
 
 ### Option 1: One-line install (recommended)
 
-Run in PowerShell. This downloads the latest release binary into `%LOCALAPPDATA%\WinCompositorGuard`, checks its SHA256 hash, registers a zero-UAC interactive logon task, fixes `SystemResponsiveness` if it is set to `0`, and starts the tray daemon right away:
+Run in PowerShell from the administrator account you use to sign in. Setup verifies the release SHA256 before requesting elevation. It installs the executable in `%ProgramFiles%\WinCompositorGuard`, registers **WinCompositorGuard Protected** for that account's interactive logon, fixes `SystemResponsiveness` if it is set to `0`, and requests an immediate tray launch.
 
 ```powershell
 irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
@@ -91,13 +91,17 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 1. Download `WinCompositorGuard.exe` from [Releases](https://github.com/LoreanXavier/WinCompositorGuard/releases/latest).
 2. Double-click it (accept the UAC prompt once). A 2x2 core-grid icon appears in the system tray (check the `^` overflow tray on Windows 11); the bottom-right core shows live compositor state (green = healthy, amber = degraded, red = stalled, gray = paused).
-3. Right-click the tray icon and check **Start with Windows** so it launches silently on every boot without prompting again.
+3. Right-click the tray icon and check **Start with Windows** to install the protected copy and launch it automatically at logon.
 
 ### Updates
 
 `WinCompositorGuard.exe` makes **zero background network requests** and has **no silent self-updater**. An elevated binary should never download and execute remote code on its own. Clicking **Check for Updates** in the tray menu performs a single read-only check against GitHub Releases and offers to open the release page in your browser. To update, either download a new release manually, re-run `install.ps1`, or build from source.
 
-`--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes. Setup stops with exit code 2 if the active instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. Releases through v1.0.2 lack the shutdown channel. To upgrade from one of those releases while it is running, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup. Reboot before starting the guard again after a forced stop, since affinity changes can outlive the daemon.
+For upgrades from **v1.0.2 or earlier**, first disable **WinCompositorGuard** in Task Scheduler and reboot. Then run the new installer or run `--install` from a freshly downloaded, verified release or a trusted MSVC build. Rebooting clears affinity changes that can outlive the old daemon. Use the same procedure with the new `--uninstall` command to retire a legacy installation without registering a new task.
+
+Setup disables the existing logon tasks before requesting a clean shutdown from a running tray or silent instance. It deletes the retired registrations before staging a new executable. The protected task targets the Program Files executable and uses that directory as its working directory. Administrators and SYSTEM control the installed files and task. Existing per-user configuration stays in `%LOCALAPPDATA%\WinCompositorGuard`. Setup leaves legacy files there for the account owner to remove after migration. Diagnostic logs stay in memory.
+
+Exit code 2 means the daemon has no compatible shutdown channel. Exit code 3 means the handoff ended without a clean exit. Reboot before retrying either case. For code 4, close any active tray menus and wait for maintenance to finish before retrying. For code 5, verify the installer source and have an administrator inspect the Program Files install path for unexpected permissions or redirects. For codes 6 or 9, check the task registrations and retry from the verified release. If registration succeeded but the launch request failed, code 7, run **WinCompositorGuard Protected** from Task Scheduler. If an upgrade fails after disabling an old task, leave it disabled and retry setup.
 
 The one-shot commands `--install`, `--uninstall`, and `--heal-dwm` return the elevated command's exit code. In PowerShell, use `(Start-Process .\WinCompositorGuard.exe -ArgumentList --install -NoNewWindow -Wait -PassThru).ExitCode` to wait for the GUI executable and read its status.
 
@@ -108,8 +112,8 @@ You can inspect live metrics or control the daemon from any terminal:
 ```powershell
 WinCompositorGuard.exe --monitor      # Open live read-only console dashboard alongside the running daemon
 WinCompositorGuard.exe --once         # Print one live diagnostic snapshot and exit
-WinCompositorGuard.exe --install      # Install to %LOCALAPPDATA%, register logon task, fix MMCSS, start
-WinCompositorGuard.exe --uninstall    # Stop daemon and remove the Windows logon task
+WinCompositorGuard.exe --install      # Install to Program Files, register logon task, fix MMCSS, start
+WinCompositorGuard.exe --uninstall    # Stop daemon and remove its logon tasks
 WinCompositorGuard.exe --silent       # Run with no tray icon and no console window
 WinCompositorGuard.exe --heal-dwm     # Trigger one clean dwm.exe restart (~300 ms) and exit
 ```
