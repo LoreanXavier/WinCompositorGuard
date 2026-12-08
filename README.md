@@ -15,6 +15,8 @@
 
 </div>
 
+WinCompositorGuard supports Intel Core and AMD Ryzen processors, including models without hybrid cores or 3D V-Cache. When core isolation is enabled, it selects a core automatically using the topology reported by Windows.
+
 > [!IMPORTANT]
 > **WinCompositorGuard is made by one person in their spare time.** If it fixed your stutter and you want to support further work on it, please consider supporting on [**Patreon**](https://www.patreon.com/loreanxavier).
 
