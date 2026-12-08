@@ -933,6 +933,7 @@ static MaintenanceAccess acquire_daemon_for_maintenance(
     const DWORD gate = maintenance.acquire(timeoutMs);
     if (gate == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
     if (gate != WAIT_OBJECT_0) return MaintenanceAccess::Unavailable;
+    UniqueHandle legacyProc(nullptr, CloseHandle);
     {
         NamedMutex publication(names.publication);
         const DWORD published = publication.acquire(std::min(PUBLICATION_WAIT_MS, remaining()));
@@ -954,16 +955,21 @@ static MaintenanceAccess acquire_daemon_for_maintenance(
 
             // Smooth upgrade path for legacy tray instances (v1.0.0-v1.0.2):
             // Their tray window handles WM_CLOSE by deleting the tray icon, restoring affinities,
-            // and releasing MUTEX_NAME cleanly. Only used for the production daemon mutex so
-            // isolated test instances retain strict NoShutdownChannel semantics.
+            // and returning 0 from WinMain. However, v1.0.0-v1.0.2 closed hMutex without calling
+            // ReleaseMutex first, so Windows reports WAIT_ABANDONED even on a clean exit (code 0).
+            // Only used for the production daemon mutex so isolated test instances retain strict
+            // NoShutdownChannel / UncleanShutdown semantics.
             if (std::wcscmp(names.daemon, MUTEX_NAME) == 0) {
                 if (HWND hLegacy = FindWindowW(TRAY_WND_CLASS, nullptr)) {
                     DWORD oldPid = 0;
                     GetWindowThreadProcessId(hLegacy, &oldPid);
                     if (oldPid != 0 && oldPid != GetCurrentProcessId()) {
-                        PostMessageW(hLegacy, WM_CLOSE, 0, 0);
-                        // Leave publication scope and wait for the legacy tray daemon to release MUTEX_NAME.
-                        goto wait_for_daemon_release;
+                        legacyProc.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, oldPid));
+                        if (legacyProc && PostMessageW(hLegacy, WM_CLOSE, 0, 0)) {
+                            // Leave publication scope and wait for the legacy tray daemon to exit.
+                            goto wait_for_daemon_release;
+                        }
+                        legacyProc.reset();
                     }
                 }
             }
@@ -974,7 +980,15 @@ static MaintenanceAccess acquire_daemon_for_maintenance(
 wait_for_daemon_release:
     const DWORD result = daemon.acquire(remaining());
     if (result == WAIT_OBJECT_0) return MaintenanceAccess::Ready;
-    if (result == WAIT_ABANDONED) return MaintenanceAccess::UncleanShutdown;
+    if (result == WAIT_ABANDONED) {
+        if (legacyProc && WaitForSingleObject(legacyProc.get(), remaining()) == WAIT_OBJECT_0) {
+            DWORD exitCode = 1;
+            if (GetExitCodeProcess(legacyProc.get(), &exitCode) && exitCode == 0) {
+                return MaintenanceAccess::Ready;
+            }
+        }
+        return MaintenanceAccess::UncleanShutdown;
+    }
     return MaintenanceAccess::Unavailable;
 }
 
