@@ -12,7 +12,8 @@
 #endif
 
 #include <windows.h>
-#include <bcrypt.h>
+#include <oleauto.h>
+#include <taskschd.h>
 #include <winternl.h>
 #include <dwmapi.h>
 #include <dxgi.h>
@@ -47,7 +48,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.1.1
+// WinCompositorGuard v1.1.2
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -61,8 +62,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.1";
-inline constexpr const char*    APP_VERSION_A    = "1.1.1";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.2";
+inline constexpr const char*    APP_VERSION_A    = "1.1.2";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -282,25 +283,6 @@ static double qpc_now_ms() {
     LARGE_INTEGER c{};
     QueryPerformanceCounter(&c);
     return static_cast<double>(c.QuadPart) * invFreqMs;
-}
-
-static int run_hidden_command(const std::wstring& cmdLine) {
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    std::wstring mutableCmd = cmdLine;
-    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, 15000);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int)code;
 }
 
 // ---------------------------------------------------------------------------
@@ -752,11 +734,89 @@ static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = 
 }
 
 // ---------------------------------------------------------------------------
-// Scheduled Task & MMCSS Helpers (Built-in One-Click Install/Uninstall)
+// Scheduled Task (Native COM ITaskService) & MMCSS Helpers
 // ---------------------------------------------------------------------------
 
+struct ScopedCom {
+    bool initialized = false;
+    ScopedCom() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        initialized = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedCom() {
+        if (initialized) CoUninitialize();
+    }
+};
+
+struct ScopedBstr {
+    BSTR value = nullptr;
+    explicit ScopedBstr(const wchar_t* s) : value(s ? SysAllocString(s) : nullptr) {}
+    explicit ScopedBstr(const std::wstring& s) : value(SysAllocStringLen(s.c_str(), static_cast<UINT>(s.size()))) {}
+    ~ScopedBstr() { if (value) SysFreeString(value); }
+    ScopedBstr(const ScopedBstr&) = delete;
+    ScopedBstr& operator=(const ScopedBstr&) = delete;
+};
+
+static bool open_root_task_folder(ITaskService** outService, ITaskFolder** outFolder) {
+    *outService = nullptr;
+    *outFolder = nullptr;
+    ITaskService* svc = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_ITaskService, reinterpret_cast<void**>(&svc))) || !svc) {
+        return false;
+    }
+    VARIANT empty{};
+    VariantInit(&empty);
+    if (FAILED(svc->Connect(empty, empty, empty, empty))) {
+        svc->Release();
+        return false;
+    }
+    ITaskFolder* folder = nullptr;
+    ScopedBstr rootPath(L"\\");
+    if (!rootPath.value || FAILED(svc->GetFolder(rootPath.value, &folder)) || !folder) {
+        svc->Release();
+        return false;
+    }
+    *outService = svc;
+    *outFolder = folder;
+    return true;
+}
+
 static bool is_autostart_installed() {
-    return run_hidden_command(L"schtasks.exe /Query /TN \"WinCompositorGuard\"") == 0;
+    ScopedCom com;
+    ITaskService* svc = nullptr;
+    ITaskFolder* folder = nullptr;
+    if (!open_root_task_folder(&svc, &folder)) return false;
+    IRegisteredTask* task = nullptr;
+    ScopedBstr name(TASK_NAME);
+    bool exists = (name.value && SUCCEEDED(folder->GetTask(name.value, &task)) && task != nullptr);
+    if (task) task->Release();
+    folder->Release();
+    svc->Release();
+    return exists;
+}
+
+static bool run_autostart_task() {
+    ScopedCom com;
+    ITaskService* svc = nullptr;
+    ITaskFolder* folder = nullptr;
+    if (!open_root_task_folder(&svc, &folder)) return false;
+    IRegisteredTask* task = nullptr;
+    ScopedBstr name(TASK_NAME);
+    bool ok = false;
+    if (name.value && SUCCEEDED(folder->GetTask(name.value, &task)) && task) {
+        VARIANT empty{};
+        VariantInit(&empty);
+        IRunningTask* running = nullptr;
+        if (SUCCEEDED(task->Run(empty, &running))) {
+            ok = true;
+            if (running) running->Release();
+        }
+        task->Release();
+    }
+    folder->Release();
+    svc->Release();
+    return ok;
 }
 
 static std::wstring xml_escape_w(const std::wstring& s) {
@@ -770,19 +830,6 @@ static std::wstring xml_escape_w(const std::wstring& s) {
         else out += c;
     }
     return out;
-}
-
-static bool write_utf16le_file(const std::wstring& path, const std::wstring& content) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const uint16_t bom = 0xFEFF;
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, &bom, sizeof(bom), &written, nullptr);
-    if (ok && !content.empty()) {
-        ok = WriteFile(h, content.data(), (DWORD)(content.size() * sizeof(wchar_t)), &written, nullptr);
-    }
-    CloseHandle(h);
-    return ok != FALSE;
 }
 
 class NamedMutex {
@@ -949,13 +996,8 @@ static bool launch_detached(const std::wstring& exePath, const std::wstring& arg
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::wstring cmd = L"\"" + exePath + L"\" " + args;
-    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
     BOOL ok = CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                             flags, nullptr, nullptr, &si, &pi);
-    if (!ok) {
-        ok = CreateProcessW(exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
-    }
+                             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
     if (!ok) return false;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -1027,23 +1069,38 @@ static TaskInstall install_autostart_task(const std::wstring& exePath, std::wstr
         L"  </Actions>\r\n"
         L"</Task>\r\n";
 
-    std::wstring xmlPath = targetDir + L"\\task.xml";
-    int rc = -1;
-    if (write_utf16le_file(xmlPath, xml)) {
-        rc = run_hidden_command(L"schtasks.exe /Create /TN \"WinCompositorGuard\" /XML \"" + xmlPath + L"\" /F");
-        DeleteFileW(xmlPath.c_str());
-    }
-    if (rc != 0) {
-        // Fallback: direct schtasks CLI if XML import fails on a non-standard domain/account
-        std::wstring fallback = L"schtasks.exe /Create /TN \"WinCompositorGuard\" /TR \"\\\"" +
-                                targetExe + L"\\\" --tray --scheduled\" /SC ONLOGON /RL HIGHEST /F";
-        rc = run_hidden_command(fallback);
-    }
-    return rc == 0 ? TaskInstall::Ready : TaskInstall::RegistrationFailed;
+    ScopedCom com;
+    ITaskService* svc = nullptr;
+    ITaskFolder* folder = nullptr;
+    if (!open_root_task_folder(&svc, &folder)) return TaskInstall::RegistrationFailed;
+
+    VARIANT empty{};
+    VariantInit(&empty);
+    ScopedBstr taskName(TASK_NAME);
+    ScopedBstr taskXml(xml);
+    IRegisteredTask* regTask = nullptr;
+    HRESULT hr = (taskName.value && taskXml.value)
+        ? folder->RegisterTask(taskName.value, taskXml.value, TASK_CREATE_OR_UPDATE,
+                               empty, empty, TASK_LOGON_INTERACTIVE_TOKEN, empty, &regTask)
+        : E_OUTOFMEMORY;
+    if (regTask) regTask->Release();
+    folder->Release();
+    svc->Release();
+    return SUCCEEDED(hr) ? TaskInstall::Ready : TaskInstall::RegistrationFailed;
 }
 
 static bool uninstall_autostart_task() {
-    return run_hidden_command(L"schtasks.exe /Delete /TN \"WinCompositorGuard\" /F") == 0;
+    ScopedCom com;
+    ITaskService* svc = nullptr;
+    ITaskFolder* folder = nullptr;
+    if (!open_root_task_folder(&svc, &folder)) return false;
+    ScopedBstr taskName(TASK_NAME);
+    HRESULT hr = taskName.value ? folder->DeleteTask(taskName.value, 0) : E_OUTOFMEMORY;
+    folder->Release();
+    svc->Release();
+    return SUCCEEDED(hr) ||
+           hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+           hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
 }
 
 static const wchar_t* set_tray_autostart(bool enabled, const LifecycleNames& names = {},
@@ -2235,8 +2292,8 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Manual Update Check & User-Confirmed SHA256-Verified Install
-// (Zero background network traffic; only runs when user clicks Check for Updates)
+// Manual Read-Only Version Check (zero background network traffic, never
+// downloads or executes remote binaries)
 // ---------------------------------------------------------------------------
 
 static bool http_get_text(const std::wstring& url, std::string& outStr) {
@@ -2296,143 +2353,6 @@ static bool http_get_text(const std::wstring& url, std::string& outStr) {
     return ok;
 }
 
-static bool http_download_to_file(const std::wstring& url, const std::wstring& dstPath, size_t maxBytes = 25 * 1024 * 1024) {
-    URL_COMPONENTSW uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{};
-    wchar_t path[2048]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 2048;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
-    if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
-
-    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.1",
-                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) return false;
-
-    bool ok = false;
-    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
-    if (hConn) {
-        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (hReq) {
-            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-            DWORD timeout = 20000;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
-            WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
-
-            if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hReq, nullptr)) {
-                DWORD status = 0, statusSz = sizeof(status);
-                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
-                if (status == 200) {
-                    HANDLE hFile = CreateFileW(dstPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (hFile != INVALID_HANDLE_VALUE) {
-                        std::vector<char> chunk(32768);
-                        size_t total = 0;
-                        bool writeOk = true;
-                        while (true) {
-                            DWORD avail = 0;
-                            if (!WinHttpQueryDataAvailable(hReq, &avail)) { writeOk = false; break; }
-                            if (avail == 0) break;
-                            DWORD toRead = std::min<DWORD>(avail, (DWORD)chunk.size());
-                            DWORD read = 0;
-                            if (!WinHttpReadData(hReq, chunk.data(), toRead, &read) || read == 0) {
-                                writeOk = false;
-                                break;
-                            }
-                            total += read;
-                            if (total > maxBytes) { writeOk = false; break; }
-                            DWORD written = 0;
-                            if (!WriteFile(hFile, chunk.data(), read, &written, nullptr) || written != read) {
-                                writeOk = false;
-                                break;
-                            }
-                        }
-                        CloseHandle(hFile);
-                        if (writeOk && total > 0) ok = true;
-                        else DeleteFileW(dstPath.c_str());
-                    }
-                }
-            }
-            WinHttpCloseHandle(hReq);
-        }
-        WinHttpCloseHandle(hConn);
-    }
-    WinHttpCloseHandle(hSess);
-    return ok;
-}
-
-static std::string compute_handle_sha256_hex(HANDLE hFile) {
-    if (!hFile || hFile == INVALID_HANDLE_VALUE) return {};
-    LARGE_INTEGER zero{};
-    if (!SetFilePointerEx(hFile, zero, nullptr, FILE_BEGIN)) return {};
-
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    std::string hexOut;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
-        DWORD objLen = 0, cbData = 0;
-        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &cbData, 0) == 0 && objLen > 0) {
-            std::vector<UCHAR> hashObj(objLen);
-            if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0) == 0) {
-                std::vector<UCHAR> buf(32768);
-                DWORD read = 0;
-                bool ok = true;
-                while (ReadFile(hFile, buf.data(), (DWORD)buf.size(), &read, nullptr) && read > 0) {
-                    if (BCryptHashData(hHash, buf.data(), read, 0) != 0) { ok = false; break; }
-                }
-                UCHAR digest[32]{};
-                if (ok && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    hexOut.reserve(64);
-                    for (UCHAR b : digest) {
-                        hexOut.push_back(kHex[b >> 4]);
-                        hexOut.push_back(kHex[b & 0xF]);
-                    }
-                }
-                BCryptDestroyHash(hHash);
-            }
-        }
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-    }
-    return hexOut;
-}
-
-static std::string extract_sha256_for_filename(const std::string& sumsText, const std::string& filename) {
-    std::istringstream ss(sumsText);
-    std::string line;
-    while (std::getline(ss, line)) {
-        if (line.find(filename) == std::string::npos) continue;
-        size_t i = 0;
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
-        if (i + 64 <= line.size()) {
-            std::string cand = line.substr(i, 64);
-            bool allHex = true;
-            for (char& c : cand) {
-                if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
-                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { allHex = false; break; }
-            }
-            if (allHex) return cand;
-        }
-    }
-    return {};
-}
-
-static std::wstring get_temp_update_exe_path() {
-    wchar_t tmp[MAX_PATH]{};
-    DWORD n = GetTempPathW(MAX_PATH, tmp);
-    if (n == 0 || n >= MAX_PATH) return get_appdata_dir() + L"\\WinCompositorGuard-update.exe";
-    return std::wstring(tmp, n) + L"WinCompositorGuard-update.exe";
-}
-
 static bool parse_semver(const std::string& s, int& maj, int& min, int& pat) {
     size_t i = (!s.empty() && (s[0] == 'v' || s[0] == 'V')) ? 1 : 0;
     maj = min = pat = 0;
@@ -2464,45 +2384,16 @@ static std::string extract_json_string(const std::string& json, const std::strin
     return (end < json.size()) ? json.substr(p + 1, end - (p + 1)) : std::string{};
 }
 
-static std::string extract_asset_download_url(const std::string& apiJson, const std::string& assetName) {
-    size_t assetsPos = apiJson.find("\"assets\"");
-    if (assetsPos == std::string::npos) return {};
-    std::string nameNeedle = "\"name\"";
-    size_t pos = assetsPos;
-    while (true) {
-        size_t p = apiJson.find(nameNeedle, pos);
-        if (p == std::string::npos) return {};
-        std::string found = extract_json_string(apiJson, "name", p);
-        if (found == assetName) {
-            return extract_json_string(apiJson, "browser_download_url", p);
-        }
-        pos = p + nameNeedle.size();
-    }
-}
-
-static bool is_trusted_release_url(const std::string& url) {
-    const std::string prefix = "https://github.com/" + wide_to_utf8(GITHUB_REPO_W) + "/releases/download/";
-    return url.rfind(prefix, 0) == 0;
-}
-
 enum class CheckResult { UpToDate, UpdateAvailable, Failed };
 
-struct ReleaseInfo {
-    std::string tag;
-    std::string exeUrl;
-    std::string sumsUrl;
-};
-
-static CheckResult check_latest_release(ReleaseInfo& out) {
-    out = {};
+static CheckResult check_latest_release_tag(std::string& outTag) {
+    outTag.clear();
     std::string apiJson;
     std::wstring apiUrl = std::wstring(L"https://api.github.com/repos/") + GITHUB_REPO_W + L"/releases/latest";
     if (!http_get_text(apiUrl, apiJson)) return CheckResult::Failed;
-    out.tag = extract_json_string(apiJson, "tag_name");
-    if (out.tag.empty()) return CheckResult::Failed;
-    out.exeUrl = extract_asset_download_url(apiJson, "WinCompositorGuard.exe");
-    out.sumsUrl = extract_asset_download_url(apiJson, "SHA256SUMS.txt");
-    return is_newer_version(out.tag, APP_VERSION_A) ? CheckResult::UpdateAvailable : CheckResult::UpToDate;
+    outTag = extract_json_string(apiJson, "tag_name");
+    if (outTag.empty()) return CheckResult::Failed;
+    return is_newer_version(outTag, APP_VERSION_A) ? CheckResult::UpdateAvailable : CheckResult::UpToDate;
 }
 
 static void run_manual_update_flow() {
@@ -2519,8 +2410,8 @@ static void run_manual_update_flow() {
             ~Guard() { flag.store(false); }
         } guard{updateBusy};
 
-        ReleaseInfo rel{};
-        auto res = check_latest_release(rel);
+        std::string tag;
+        auto res = check_latest_release_tag(tag);
         if (res == CheckResult::UpToDate) {
             std::wstring msgText = L"Already on the latest version (v" + std::wstring(APP_VERSION_W) + L").";
             MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_OK | MB_ICONINFORMATION);
@@ -2531,91 +2422,13 @@ static void run_manual_update_flow() {
             return;
         }
 
-        const bool canDirectInstall = is_trusted_release_url(rel.exeUrl) && is_trusted_release_url(rel.sumsUrl);
-        if (!canDirectInstall) {
-            std::wstring msgText = L"A newer version (" + utf8_to_wide(rel.tag) +
-                L") is available (installed: v" + std::wstring(APP_VERSION_W) +
-                L").\n\nOpen the GitHub Releases page in your browser?";
-            if (MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
-                std::wstring url = L"https://github.com/" + std::wstring(GITHUB_REPO_W) + L"/releases/latest";
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            return;
-        }
-
-        std::wstring msgText = L"A newer version (" + utf8_to_wide(rel.tag) +
+        std::wstring msgText = L"A newer version (" + utf8_to_wide(tag) +
             L") is available (installed: v" + std::wstring(APP_VERSION_W) +
-            L").\n\n"
-            L"Yes: Download, verify SHA256, and install now\n"
-            L"No: Open the GitHub Releases page in your browser\n"
-            L"Cancel: Close";
-        int choice = MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (choice == IDNO) {
+            L").\n\nOpen the GitHub Releases page in your browser?";
+        if (MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
             std::wstring url = L"https://github.com/" + std::wstring(GITHUB_REPO_W) + L"/releases/latest";
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return;
         }
-        if (choice != IDYES) return;
-
-        std::string sumsText;
-        if (!http_get_text(utf8_to_wide(rel.sumsUrl), sumsText)) {
-            MessageBoxW(nullptr, L"Could not download SHA256SUMS.txt. Update aborted.", APP_NAME, MB_OK | MB_ICONERROR);
-            return;
-        }
-        std::string expectedSha = extract_sha256_for_filename(sumsText, "WinCompositorGuard.exe");
-        if (expectedSha.size() != 64) {
-            MessageBoxW(nullptr, L"SHA256SUMS.txt did not contain a valid digest for WinCompositorGuard.exe. Update aborted.",
-                        APP_NAME, MB_OK | MB_ICONERROR);
-            return;
-        }
-
-        std::wstring tempExe = get_temp_update_exe_path();
-        DeleteFileW(tempExe.c_str());
-        if (!http_download_to_file(utf8_to_wide(rel.exeUrl), tempExe)) {
-            MessageBoxW(nullptr, L"Could not download the new release binary. Update aborted.", APP_NAME, MB_OK | MB_ICONERROR);
-            return;
-        }
-
-        // Open read-only with FILE_SHARE_READ (no write/delete sharing) and reject reparse points
-        // so the verified binary cannot be swapped between SHA256 verification and launch.
-        HANDLE hLocked = CreateFileW(tempExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                     OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        BY_HANDLE_FILE_INFORMATION fi{};
-        if (hLocked == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(hLocked, &fi) ||
-            (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-            if (hLocked != INVALID_HANDLE_VALUE) CloseHandle(hLocked);
-            DeleteFileW(tempExe.c_str());
-            MessageBoxW(nullptr, L"Could not lock downloaded release binary for verification. Update aborted.",
-                        APP_NAME, MB_OK | MB_ICONERROR);
-            return;
-        }
-        UniqueHandle lockedImage(hLocked, CloseHandle);
-
-        std::string actualSha = compute_handle_sha256_hex(lockedImage.get());
-        if (actualSha.empty() || actualSha != expectedSha) {
-            lockedImage.reset();
-            DeleteFileW(tempExe.c_str());
-            MessageBoxW(nullptr, L"SHA256 verification failed! The downloaded file was deleted and will not be executed.",
-                        APP_NAME, MB_OK | MB_ICONERROR);
-            return;
-        }
-
-        if (g_stop.load()) {
-            lockedImage.reset();
-            DeleteFileW(tempExe.c_str());
-            return;
-        }
-
-        // Launch the verified installer detached while keeping the read-only image handle open
-        // until the child starts (or this daemon exits during the cooperative shutdown handoff).
-        if (!launch_detached(tempExe, L"--install")) {
-            lockedImage.reset();
-            DeleteFileW(tempExe.c_str());
-            MessageBoxW(nullptr, L"Downloaded and verified the update, but could not launch the installer.",
-                        APP_NAME, MB_OK | MB_ICONERROR);
-            return;
-        }
-        Sleep(2000);
     }).detach();
 }
 
@@ -3156,8 +2969,8 @@ static DWORD run_setup(OneShot command) {
 
     // Keep the maintenance gate until the launch request is issued. A scheduled
     // start then takes the gate and checks that the task still exists.
-    // Prefer Task Scheduler so Start-Process -Wait won't follow the daemon.
-    if (run_hidden_command(L"schtasks.exe /Run /TN \"WinCompositorGuard\"") == 0) return 0;
+    // Prefer Task Scheduler COM API so Start-Process -Wait won't follow the daemon.
+    if (run_autostart_task()) return 0;
     return launch_detached(installedExe, L"--tray --scheduled") ? 0 : INSTALLED_START_FAILED;
 }
 
@@ -3249,12 +3062,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         daemon.emplace();
         const auto started = daemon->start(scheduledStart ? is_autostart_installed : nullptr);
         if (started != DaemonStart::Ready) return started == DaemonStart::Failed ? 1 : 0;
-        // Clean up any leftover binaries from a previous update.
+        // Clean up any leftover .old binary from a previous update.
         DeleteFileW((get_self_exe_path() + L".old").c_str());
-        std::wstring tempUpdate = get_temp_update_exe_path();
-        if (to_lower(get_self_exe_path()) != to_lower(tempUpdate)) {
-            DeleteFileW(tempUpdate.c_str());
-        }
     }
 
     load_config_file(cfg);

@@ -95,9 +95,7 @@ irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/insta
 
 ### Updates
 
-`WinCompositorGuard.exe` makes **zero background network requests** and never updates itself silently. When you click **Check for Updates** in the tray menu, it checks GitHub Releases once and gives you the choice to:
-- **Yes:** download the new release binary over HTTPS from `github.com/LoreanXavier/WinCompositorGuard/releases/download/`, verify its SHA256 digest against `SHA256SUMS.txt` using Windows CNG (`bcrypt`) — aborting and deleting the file on any mismatch — and run a clean handoff install automatically.
-- **No:** open the GitHub Releases page in your browser instead.
+`WinCompositorGuard.exe` makes **zero background network requests** and has **no in-app binary downloader**. Clicking **Check for Updates** in the tray menu performs a single read-only version check against GitHub Releases and offers to open the Releases page in your browser. To update, re-run `install.ps1` (which verifies `SHA256SUMS.txt`), download a new release manually, or build from source. Every release binary also includes a GitHub build provenance attestation (`gh attestation verify WinCompositorGuard.exe --repo LoreanXavier/WinCompositorGuard`).
 
 `--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes (and also support graceful `WM_CLOSE` handoff for running v1.0.0–v1.0.2 tray instances). Setup stops with exit code 2 if a legacy headless/silent instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. If a legacy headless instance cannot be stopped cleanly, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup.
 

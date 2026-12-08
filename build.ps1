@@ -23,7 +23,7 @@ if (Get-Command g++ -ErrorAction SilentlyContinue) {
     if ($Strip) { $flags += "-s" }
     $inputs = @($src)
     if (Test-Path $resObj) { $inputs += $resObj }
-    & g++ @flags @inputs -o $outExe -lbcrypt -ldwmapi -ldxgi -lgdi32 -lpsapi -ladvapi32 -lshell32 -luser32 -lole32 -lwinhttp
+    & g++ @flags @inputs -o $outExe -ldwmapi -ldxgi -lgdi32 -lpsapi -ladvapi32 -lshell32 -luser32 -lole32 -loleaut32 -ltaskschd -luuid -lwinhttp
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } elseif (Get-Command cl -ErrorAction SilentlyContinue) {
     Write-Host "Building with MSVC (cl.exe)..."
@@ -33,7 +33,7 @@ if (Get-Command g++ -ErrorAction SilentlyContinue) {
         & rc /nologo /fo $resFile $rc
         if ($LASTEXITCODE -eq 0) { $inputs += $resFile }
     }
-    & cl /nologo /std:c++20 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE @inputs /Fe:$outExe /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 bcrypt.lib dwmapi.lib dxgi.lib gdi32.lib psapi.lib advapi32.lib shell32.lib user32.lib ole32.lib winhttp.lib
+    & cl /nologo /std:c++20 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE @inputs /Fe:$outExe /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /MANIFEST:NO dwmapi.lib dxgi.lib gdi32.lib psapi.lib advapi32.lib shell32.lib user32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib winhttp.lib
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     throw "No C++20 compiler found. Install MinGW-w64 (g++) or Visual Studio Build Tools (cl.exe)."

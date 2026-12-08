@@ -7,7 +7,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(WinCompositorGuard WIN32 src/main.cpp src/app.rc)
 target_compile_definitions(WinCompositorGuard PRIVATE UNICODE _UNICODE)
 set(wcg_windows_libraries
-    bcrypt
     dwmapi
     dxgi
     gdi32
@@ -16,6 +15,9 @@ set(wcg_windows_libraries
     shell32
     user32
     ole32
+    oleaut32
+    taskschd
+    uuid
     winhttp
 )
 target_link_libraries(WinCompositorGuard PRIVATE ${wcg_windows_libraries})
@@ -25,7 +27,7 @@ if (MINGW)
     target_link_options(WinCompositorGuard PRIVATE -municode -static -static-libgcc -static-libstdc++ -s)
 elseif (MSVC)
     target_compile_options(WinCompositorGuard PRIVATE /O2 /W4 /EHsc /MT)
-    target_link_options(WinCompositorGuard PRIVATE /DEPENDENTLOADFLAG:0x800)
+    target_link_options(WinCompositorGuard PRIVATE /DEPENDENTLOADFLAG:0x800 /MANIFEST:NO)
 endif()
 
 include(CTest)
