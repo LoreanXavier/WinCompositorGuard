@@ -171,6 +171,14 @@ cmake --build build --config Release
 
 The output is a single standalone binary at `build\WinCompositorGuard.exe`.
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Scope:** Only release binaries built directly from this repository's source code via GitHub Actions (`.github/workflows/release.yml`) are signed. No local builds and no third-party binaries are signed.
+- **Roles:** Committers, Reviewers, and SignPath Approvers: [@LoreanXavier](https://github.com/LoreanXavier).
+- **Privacy:** This program does not collect telemetry or transfer any information to other networked systems unless specifically requested by the user (for example, clicking **Check for Updates** in the tray menu performs a single read-only version lookup against the GitHub Releases API).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

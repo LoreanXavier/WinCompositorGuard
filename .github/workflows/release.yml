@@ -6,9 +6,20 @@ on:
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: "SignPath signing policy slug (use test-signing to test before production cert)"
+        required: true
+        default: "test-signing"
+        type: choice
+        options:
+          - test-signing
+          - release-signing
 
 permissions:
   contents: write
+  actions: read
   id-token: write
   attestations: write
 
@@ -26,9 +37,6 @@ jobs:
           cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item build\Release\WinCompositorGuard.exe build\WinCompositorGuard.exe
-          $hash = (Get-FileHash build\WinCompositorGuard.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  WinCompositorGuard.exe" | Set-Content -Encoding ascii build\SHA256SUMS.txt
-          Get-Content build\SHA256SUMS.txt
 
       - name: Test Release build
         shell: pwsh
@@ -40,7 +48,57 @@ jobs:
           $p = Start-Process -FilePath build\WinCompositorGuard.exe -ArgumentList "--help" -NoNewWindow -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Exit code $($p.ExitCode)" }
 
-      - name: Upload build artifact
+      - name: Upload unsigned binary for SignPath
+        id: upload-unsigned
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinCompositorGuard-unsigned
+          path: build/WinCompositorGuard.exe
+
+      - name: Sign binary via SignPath Foundation
+        if: >-
+          (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) &&
+          vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'WinCompositorGuard' }}
+          signing-policy-slug: ${{ github.event_name == 'workflow_dispatch' && inputs.signing_policy || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: build/signed
+
+      - name: Replace binary with signed copy and verify signature
+        if: >-
+          (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) &&
+          vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          $signed = "build\signed\WinCompositorGuard.exe"
+          if (-not (Test-Path $signed)) {
+            Get-ChildItem -Recurse build\signed | Format-Table FullName,Length
+            throw "Expected signed binary at $signed"
+          }
+          Copy-Item $signed build\WinCompositorGuard.exe -Force
+          $sig = Get-AuthenticodeSignature build\WinCompositorGuard.exe
+          $sig | Format-List Status,StatusMessage,@{n='Subject';e={$_.SignerCertificate.Subject}},@{n='Thumbprint';e={$_.SignerCertificate.Thumbprint}}
+          if (-not $sig.SignerCertificate) {
+            throw "Signed binary is missing an Authenticode certificate!"
+          }
+          if ("${{ github.event_name }}" -ne "workflow_dispatch" -and $sig.Status -ne "Valid") {
+            throw "Release signature status is $($sig.Status): $($sig.StatusMessage)"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash build\WinCompositorGuard.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  WinCompositorGuard.exe" | Set-Content -Encoding ascii build\SHA256SUMS.txt
+          Get-Content build\SHA256SUMS.txt
+
+      - name: Upload final build artifact
         uses: actions/upload-artifact@v4
         with:
           name: WinCompositorGuard-x64
