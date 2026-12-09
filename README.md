@@ -142,6 +142,23 @@ hook_protected_processes =
 
 Add heavy all-core render/benchmark tools (for example `blender.exe,cinebench.exe`) to `auto_pause_processes` to pause core isolation automatically while they run and resume when they exit.
 
+## Optional soft isolation (experimental)
+
+[#optional-soft-isolation-experimental](#optional-soft-isolation-experimental)
+
+Three opt-in switches in `config.ini` (all `0` by default, so the classic behavior is unchanged). Use **Reload Config** in the tray menu after editing.
+
+```
+use_cpu_sets = 1
+adaptive_isolation = 1
+adaptive_hz_ratio = 0.75
+dwm_ideal_processor = 1
+```
+
+- **`use_cpu_sets`** confines heavy workloads with Windows CPU Sets (a soft scheduler preference) instead of a hard `SetProcessAffinityMask`. Processes that already have CPU Sets assigned by another tool are left alone, and the original assignment is restored on pause, exit, or config reload. The `dwm.exe` lane remains a hard mask. On Windows versions without CPU Sets, it falls back to the affinity mask automatically.
+- **`adaptive_isolation`** confines workloads only while the compositor is stalling (`DwmFlush()` cadence below `adaptive_hz_ratio` of the compositor target, or a p95 frame interval above 2.5x the refresh period). It needs two bad probes spanning at least 1.5 s to start and about 5 s of healthy probes to release, so it never flaps. Detection follows the monitor's probe cadence, which is roughly every 2.85 s in daemon mode. The DWM lane is never released.
+- **`dwm_ideal_processor`** hints the hottest `dwm.exe` thread toward the reserved lane's primary logical CPU (the original ideal processor is restored on pause or exit). Because `dwm.exe` is already confined to the lane, this mainly picks the SMT sibling.
+
 ## Safety and limits
 
 - **No DLL injection, no hooks, no kernel drivers.** Everything runs in user mode using standard documented Win32/NT APIs (`SetProcessAffinityMask`, `SetThreadPriority`, `SetPriorityClass`, `SetProcessInformation`) plus `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`. It never reads or writes another process's memory.

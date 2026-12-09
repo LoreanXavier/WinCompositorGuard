@@ -107,6 +107,28 @@ using PFN_D3DKMTSetProcessSchedulingPriorityClass = LONG(WINAPI*)(HANDLE, D3DKMT
 using PFN_NtQuerySystemInformation                = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
 using PFN_SetProcessInformation                   = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
 
+// CPU Sets (Windows 10+). Declared locally and resolved dynamically so older SDK headers still build.
+// Layout mirrors SYSTEM_CPU_SET_INFORMATION (32 bytes on x64).
+struct WCG_CPU_SET_INFORMATION {
+    ULONG Size;
+    ULONG Type;  // 0 = CpuSetInformation
+    struct {
+        ULONG Id;
+        USHORT Group;
+        UCHAR LogicalProcessorIndex;
+        UCHAR CoreIndex;
+        UCHAR LastLevelCacheIndex;
+        UCHAR NumaNodeIndex;
+        UCHAR EfficiencyClass;
+        UCHAR AllFlags;
+        ULONG Reserved;
+        ULONG64 AllocationTag;
+    } CpuSet;
+};
+using PFN_GetSystemCpuSetInformation = BOOL(WINAPI*)(WCG_CPU_SET_INFORMATION*, ULONG, PULONG, HANDLE, ULONG);
+using PFN_SetProcessDefaultCpuSets   = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+using PFN_GetProcessDefaultCpuSets   = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+
 #ifndef ProcessPowerThrottling
 #define ProcessPowerThrottling ((PROCESS_INFORMATION_CLASS)4)
 #endif
@@ -606,6 +628,12 @@ struct GuardConfig {
 
     // Processes that automatically pause core isolation while running (e.g. blender.exe, cinebench.exe)
     std::unordered_set<std::wstring> autoPauseProcs;
+
+    // Optional soft-isolation features. All default to off, which keeps the classic behavior.
+    bool useCpuSets = false;          // confine workloads with CPU Sets (soft preference) instead of a hard affinity mask
+    bool adaptiveIsolation = false;   // confine workloads only while the compositor is actually stalling
+    bool dwmIdealProcessor = false;   // hint the hot dwm.exe thread toward the reserved lane's primary logical CPU
+    double adaptiveHzRatio = 0.75;    // stalling = DwmFlush cadence below this fraction of the compositor target
 };
 
 static std::wstring get_config_path() {
@@ -658,7 +686,16 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "# Editable list of unfocused compute/transcode apps capped to BELOW_NORMAL WDDM GPU priority\n"
       << "low_gpu_processes = python.exe,pythonw.exe,ollama.exe,llama-server.exe,ffmpeg.exe,handbrakecli.exe\n"
       << "# Extra user apps with global keyboard/mouse hooks to protect from Idle demotion (e.g. discord.exe,autohotkey64.exe)\n"
-      << "hook_protected_processes =\n";
+      << "hook_protected_processes =\n\n"
+      << "# Optional soft isolation (all off by default)\n"
+      << "# Confine heavy workloads with CPU Sets (soft preference) instead of a hard affinity mask\n"
+      << "use_cpu_sets = 0\n"
+      << "# Only confine workloads while the compositor is stalling; release them once it recovers\n"
+      << "adaptive_isolation = 0\n"
+      << "# Stalling means DwmFlush cadence below this fraction of the compositor target (0.50 - 0.95)\n"
+      << "adaptive_hz_ratio = 0.75\n"
+      << "# Also hint the hot dwm.exe thread toward the reserved lane's primary logical CPU\n"
+      << "dwm_ideal_processor = 0\n";
 }
 
 static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = {}) {
@@ -725,6 +762,16 @@ static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = 
                 cfg.hookProtectedProcs.clear();
                 ensure_core_shell_hook_protection(cfg.hookProtectedProcs);
                 parse_csv_into(val, cfg.hookProtectedProcs);
+            }
+            else if (key == L"use_cpu_sets") cfg.useCpuSets = asBool();
+            else if (key == L"adaptive_isolation") cfg.adaptiveIsolation = asBool();
+            else if (key == L"dwm_ideal_processor") cfg.dwmIdealProcessor = asBool();
+            else if (key == L"adaptive_hz_ratio") {
+                size_t parsed = 0;
+                double ratio = std::stod(val, &parsed);
+                if (parsed == val.size() && std::isfinite(ratio) && ratio >= 0.5 && ratio <= 0.95) {
+                    cfg.adaptiveHzRatio = ratio;
+                }
             }
             // Legacy additive keys kept for backwards compatibility with v1.0.x config.ini
             else if (key == L"extra_low_gpu_processes") parse_csv_into(val, cfg.lowGpuPrioProcs);
@@ -1510,6 +1557,114 @@ static bool matches_dwm_thread(HANDLE thread, const DwmThread& target) {
 }
 
 // ---------------------------------------------------------------------------
+// CPU Sets helpers (soft CPU preference; resolved dynamically)
+// ---------------------------------------------------------------------------
+
+struct CpuSetApi {
+    PFN_GetSystemCpuSetInformation getInfo = nullptr;
+    PFN_SetProcessDefaultCpuSets setDefault = nullptr;
+    PFN_GetProcessDefaultCpuSets getDefault = nullptr;
+    bool ok() const { return getInfo && setDefault && getDefault; }
+};
+
+static const CpuSetApi& cpu_set_api() {
+    static const CpuSetApi api = [] {
+        CpuSetApi a;
+        if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+            a.getInfo = reinterpret_cast<PFN_GetSystemCpuSetInformation>(
+                reinterpret_cast<void*>(GetProcAddress(k32, "GetSystemCpuSetInformation")));
+            a.setDefault = reinterpret_cast<PFN_SetProcessDefaultCpuSets>(
+                reinterpret_cast<void*>(GetProcAddress(k32, "SetProcessDefaultCpuSets")));
+            a.getDefault = reinterpret_cast<PFN_GetProcessDefaultCpuSets>(
+                reinterpret_cast<void*>(GetProcAddress(k32, "GetProcessDefaultCpuSets")));
+        }
+        return a;
+    }();
+    return api;
+}
+
+// Maps a group-0 logical-processor mask to the matching CPU Set IDs (sorted).
+static std::vector<ULONG> cpu_set_ids_for_mask(DWORD_PTR mask) {
+    std::vector<ULONG> ids;
+    const auto& api = cpu_set_api();
+    if (!api.ok() || mask == 0) return ids;
+
+    ULONG len = 0;
+    api.getInfo(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (len < sizeof(WCG_CPU_SET_INFORMATION)) return ids;
+    std::vector<uint8_t> buf(len);
+    if (!api.getInfo(reinterpret_cast<WCG_CPU_SET_INFORMATION*>(buf.data()), len, &len, GetCurrentProcess(), 0)) {
+        return ids;
+    }
+    for (size_t off = 0; off + sizeof(WCG_CPU_SET_INFORMATION) <= len;) {
+        const auto* entry = reinterpret_cast<const WCG_CPU_SET_INFORMATION*>(buf.data() + off);
+        if (entry->Size < sizeof(WCG_CPU_SET_INFORMATION)) break;
+        if (entry->Type == 0 && entry->CpuSet.Group == 0 && entry->CpuSet.LogicalProcessorIndex < 64 &&
+            ((mask >> entry->CpuSet.LogicalProcessorIndex) & 1ULL)) {
+            ids.push_back(entry->CpuSet.Id);
+        }
+        off += entry->Size;
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+// Reads the process default CPU Sets (empty = none assigned). Returns false when it cannot be read.
+static bool read_cpu_sets(HANDLE process, std::vector<ULONG>& out) {
+    out.clear();
+    const auto& api = cpu_set_api();
+    if (!api.ok()) return false;
+    ULONG required = 0;
+    if (api.getDefault(process, nullptr, 0, &required)) return required == 0;
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || required == 0 || required > 1024) return false;
+    out.resize(required);
+    ULONG got = 0;
+    if (!api.getDefault(process, out.data(), required, &got) || got != required) {
+        out.clear();
+        return false;
+    }
+    std::sort(out.begin(), out.end());
+    return true;
+}
+
+// Writes the process default CPU Sets. An empty list clears the assignment.
+static bool write_cpu_sets(HANDLE process, const std::vector<ULONG>& ids) {
+    const auto& api = cpu_set_api();
+    if (!api.ok()) return false;
+    return api.setDefault(process, ids.empty() ? nullptr : ids.data(), static_cast<ULONG>(ids.size())) != FALSE;
+}
+
+// Hysteresis for adaptive isolation: enter after sustained bad compositor observations,
+// leave only after sustained healthy ones, so isolation never flaps on a single probe.
+class StressGate {
+public:
+    bool observe(bool bad, double endMs, double enterAfterMs = 1500.0, double exitAfterMs = 5000.0) {
+        if (bad) {
+            if (badCount_ == 0) badSinceMs_ = endMs;
+            badCount_ = std::min(badCount_ + 1, 1000);
+            goodCount_ = 0;
+            if (!stressed_ && badCount_ >= 2 && endMs - badSinceMs_ >= enterAfterMs) stressed_ = true;
+        } else {
+            if (goodCount_ == 0) goodSinceMs_ = endMs;
+            goodCount_ = std::min(goodCount_ + 1, 1000);
+            badCount_ = 0;
+            if (stressed_ && goodCount_ >= 2 && endMs - goodSinceMs_ >= exitAfterMs) stressed_ = false;
+        }
+        return stressed_;
+    }
+
+    bool stressed() const { return stressed_; }
+    void reset() { *this = {}; }
+
+private:
+    bool stressed_ = false;
+    int badCount_ = 0;
+    int goodCount_ = 0;
+    double badSinceMs_ = 0.0;
+    double goodSinceMs_ = 0.0;
+};
+
+// ---------------------------------------------------------------------------
 // Core Enforcement Engine
 // ---------------------------------------------------------------------------
 
@@ -1573,6 +1728,16 @@ public:
             sum.dwmPrivMb = localDwm->privateBytes / (1024.0 * 1024.0);
             sum.dwmHotTid = dwmCpu.hotThread.tid;
             sum.dwmHotTidCpuPct = dwmCpu.hotThreadPct;
+        }
+
+        if (localDwm && cfg_.dwmIdealProcessor && !cfg_.monitorOnly && !cfg_.paused.load() &&
+            dwmCpu.hotThread.tid && dwmCpu.hotThreadPct >= 20.0) {
+            apply_dwm_ideal(dwmCpu.hotThread);
+        }
+        // Adaptive mode: once the compositor has recovered, hand the workload lanes back.
+        if (cfg_.adaptiveIsolation && !stressGate_.stressed() && !cfg_.monitorOnly && !cfg_.paused.load() &&
+            !affinityApplied_.empty()) {
+            release_workload_affinities_unlocked();
         }
 
         double totalCorePct = 0.0;
@@ -1686,7 +1851,7 @@ public:
                                    (privMb >= cfg_.autoIsolatePrivMb) ||
                                    (cfg_.compilerThrottleProcs.count(p2.lowerName) > 0) ||
                                    (cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0);
-                    if (isHeavy) {
+                    if (isHeavy && workload_confinement_allowed()) {
                         apply_affinity(pid, p2, topo_.workloadLaneMask, /*isInteractive=*/false);
                     }
                 }
@@ -1727,6 +1892,10 @@ public:
                 ++it;
             }
         }
+        for (auto it = idealApplied_.begin(); it != idealApplied_.end(); ) {
+            if (WaitForSingleObject(it->second.thread.get(), 0) == WAIT_OBJECT_0) it = idealApplied_.erase(it);
+            else ++it;
+        }
         for (auto it = powerThrottleDisabledPids_.begin(); it != powerThrottleDisabledPids_.end(); ) {
             if (!alivePids.count(*it)) it = powerThrottleDisabledPids_.erase(it);
             else ++it;
@@ -1743,6 +1912,7 @@ public:
 
     void observe_dwm(const DwmCpu& cpu, const CompositorStats& comp, double startMs, double endMs) {
         std::lock_guard<std::mutex> lk(mu_);
+        update_stress_unlocked(comp, endMs);
         if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || !cfg_.autoHealDwm ||
             shutdown_pending() || startMs <= observeDwmAfterMs_) {
             dwmStall_.reset();
@@ -1805,7 +1975,9 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         bool topoChanged = (freshTopo.interactiveLaneMask != topo_.interactiveLaneMask ||
                             freshTopo.workloadLaneMask != topo_.workloadLaneMask ||
-                            !fresh.isolateInteractiveCore);
+                            !fresh.isolateInteractiveCore ||
+                            fresh.useCpuSets != cfg_.useCpuSets ||
+                            fresh.dwmIdealProcessor != cfg_.dwmIdealProcessor);
         if (topoChanged) {
             restore_owned_affinities_unlocked();
         }
@@ -1826,7 +1998,12 @@ public:
         cfg_.excludedProcs = std::move(fresh.excludedProcs);
         cfg_.customDwmCoreMask = fresh.customDwmCoreMask;
         cfg_.autoPauseProcs = std::move(fresh.autoPauseProcs);
+        cfg_.useCpuSets = fresh.useCpuSets;
+        cfg_.adaptiveIsolation = fresh.adaptiveIsolation;
+        cfg_.dwmIdealProcessor = fresh.dwmIdealProcessor;
+        cfg_.adaptiveHzRatio = fresh.adaptiveHzRatio;
         topo_ = freshTopo;
+        stressGate_.reset();
         dwmStall_.reset();
         observeDwmAfterMs_ = qpc_now_ms();
         log("Reloaded config.ini live.");
@@ -1834,6 +2011,7 @@ public:
     }
 
     bool is_auto_paused() const { std::lock_guard<std::mutex> lk(mu_); return autoPaused_; }
+    bool is_compositor_stressed() const { std::lock_guard<std::mutex> lk(mu_); return stressGate_.stressed(); }
     CpuTopology topology() const { std::lock_guard<std::mutex> lk(mu_); return topo_; }
 
     std::vector<ActionLogEntry> logs_copy() const {
@@ -1846,22 +2024,134 @@ public:
     void add_log(const std::string& msg) { std::lock_guard<std::mutex> lk(mu_); log(msg); }
 
 private:
+    struct OwnedAffinity;
+
+    // True when the owned mask / CPU Set assignment was restored, or someone else already changed it.
+    bool restore_affinity_entry(const OwnedAffinity& owned) {
+        HANDLE process = owned.process.get();
+        if (owned.cpuSets) {
+            std::vector<ULONG> current;
+            return read_cpu_sets(process, current) &&
+                (current != owned.appliedSets || write_cpu_sets(process, owned.originalSets));
+        }
+        DWORD_PTR current = 0, system = 0;
+        return GetProcessAffinityMask(process, &current, &system) &&
+            (current != owned.applied ||
+             ((owned.original & system) == owned.original &&
+              SetProcessAffinityMask(process, owned.original)));
+    }
+
     bool restore_owned_affinities_unlocked() {
+        restore_dwm_ideals_unlocked();
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
-            const auto& owned = it->second;
-            HANDLE process = owned.process.get();
-            DWORD_PTR current = 0, system = 0;
-            const bool restoredOrChanged = GetProcessAffinityMask(process, &current, &system) &&
-                (current != owned.applied ||
-                 ((owned.original & system) == owned.original &&
-                  SetProcessAffinityMask(process, owned.original)));
-            if (restoredOrChanged || WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            if (restore_affinity_entry(it->second) || WaitForSingleObject(it->second.process.get(), 0) == WAIT_OBJECT_0) {
                 it = affinityApplied_.erase(it);
             } else {
                 ++it;
             }
         }
         return affinityApplied_.empty();
+    }
+
+    // Adaptive mode: give workload processes their full CPU range back; the DWM lane stays reserved.
+    void release_workload_affinities_unlocked() {
+        size_t released = 0;
+        for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
+            if (it->second.interactive) { ++it; continue; }
+            if (restore_affinity_entry(it->second) || WaitForSingleObject(it->second.process.get(), 0) == WAIT_OBJECT_0) {
+                it = affinityApplied_.erase(it);
+                ++released;
+            } else {
+                ++it;
+            }
+        }
+        if (released) log("ADAPTIVE: compositor healthy -> released " + std::to_string(released) + " workload process(es).");
+    }
+
+    void restore_dwm_ideals_unlocked() {
+        for (auto& [tid, owned] : idealApplied_) {
+            if (WaitForSingleObject(owned.thread.get(), 0) == WAIT_OBJECT_0) continue;
+            PROCESSOR_NUMBER original = owned.original, ignored{};
+            SetThreadIdealProcessorEx(owned.thread.get(), &original, &ignored);
+        }
+        idealApplied_.clear();
+    }
+
+    bool workload_confinement_allowed() const {
+        return !cfg_.adaptiveIsolation || stressGate_.stressed();
+    }
+
+    void update_stress_unlocked(const CompositorStats& comp, double endMs) {
+        if (!cfg_.adaptiveIsolation || !elevated_ || cfg_.monitorOnly || shutdown_pending() || !comp.valid) return;
+        const double refHz = (comp.dwmTargetHz > 30.0)
+            ? comp.dwmTargetHz
+            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
+        if (refHz <= 30.0 || comp.dwmHz <= 0.0) return;
+
+        const double periodMs = 1000.0 / refHz;
+        const bool bad = comp.dwmHz / refHz < cfg_.adaptiveHzRatio || comp.dwmP95Ms > periodMs * 2.5;
+        const bool was = stressGate_.stressed();
+        const bool now = stressGate_.observe(bad, endMs);
+        if (now && !was) {
+            log("ADAPTIVE: compositor stalling (" + std::to_string((int)comp.dwmHz) + "Hz / " +
+                std::to_string((int)refHz) + "Hz) -> workload isolation ON.");
+        }
+    }
+
+    const std::vector<ULONG>& workload_cpu_set_ids() {
+        if (workloadSetIdsMask_ != topo_.workloadLaneMask) {
+            workloadSetIds_ = cpu_set_ids_for_mask(topo_.workloadLaneMask);
+            workloadSetIdsMask_ = topo_.workloadLaneMask;
+        }
+        return workloadSetIds_;
+    }
+
+    // Returns true when the CPU Sets path handled the process (applied, or deliberately left alone).
+    // Returns false when CPU Sets are unavailable, so the caller can fall back to a hard affinity mask.
+    bool try_apply_cpu_sets(uint32_t pid, const ProcSample& sample, UniqueHandle& process,
+                            DWORD_PTR procMask, DWORD_PTR effective) {
+        if (topo_.multiGroup || !cpu_set_api().ok()) return false;
+        const auto& ids = workload_cpu_set_ids();
+        if (ids.empty()) return false;
+        std::vector<ULONG> original;
+        if (!read_cpu_sets(process.get(), original)) return false;
+        if (!original.empty()) return true;  // another tool already owns this process' CPU Sets
+
+        auto it = affinityApplied_.emplace(
+            pid, OwnedAffinity{std::move(process), procMask, effective, /*cpuSets=*/true, original, ids,
+                               /*interactive=*/false}).first;
+        if (!write_cpu_sets(it->second.process.get(), ids)) {
+            affinityApplied_.erase(it);
+            return true;
+        }
+        log("Core Lane [WORKLOAD/CPU-SETS]: " + wide_to_utf8(sample.name) + " (PID " + std::to_string(pid) +
+            ") -> " + std::to_string(ids.size()) + " CPU set(s)");
+        return true;
+    }
+
+    void apply_dwm_ideal(const DwmThread& target) {
+        if (idealApplied_.count(target.tid) || accessDeniedTids_.count(target.tid)) return;
+        if (!cfg_.isolateInteractiveCore || topo_.multiGroup || topo_.interactiveLaneMask == 0 ||
+            topo_.interactiveLaneMask == topo_.fullMask) return;
+
+        UniqueHandle thread(OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION | SYNCHRONIZE,
+                                       FALSE, target.tid), CloseHandle);
+        if (!thread) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) accessDeniedTids_.insert(target.tid);
+            return;
+        }
+        if (!matches_dwm_thread(thread.get(), target)) return;
+
+        BYTE cpu = 0;
+        while (cpu < 63 && !((topo_.interactiveLaneMask >> cpu) & 1ULL)) ++cpu;
+        PROCESSOR_NUMBER wanted{}, previous{};
+        wanted.Group = 0;
+        wanted.Number = cpu;
+        if (!SetThreadIdealProcessorEx(thread.get(), &wanted, &previous)) return;
+
+        log("DWM ideal processor: TID " + std::to_string(target.tid) + " -> CPU " + std::to_string((int)cpu) +
+            " (was " + std::to_string((int)previous.Number) + ")");
+        idealApplied_.emplace(target.tid, OwnedIdeal{std::move(thread), previous});
     }
 
     bool shutdown_pending() const {
@@ -1998,8 +2288,12 @@ private:
         if (!isInteractive) effective &= procMask;
         if (effective == 0 || effective == procMask) return;
 
+        // Optional soft path: CPU Sets instead of a hard mask (workloads only; the DWM lane stays a hard mask).
+        if (!isInteractive && cfg_.useCpuSets && try_apply_cpu_sets(pid, sample, process, procMask, effective)) return;
+
         // Retain this exact process object across scans, pauses and DWM restarts.
-        auto it = affinityApplied_.emplace(pid, OwnedAffinity{std::move(process), procMask, effective}).first;
+        auto it = affinityApplied_.emplace(pid, OwnedAffinity{std::move(process), procMask, effective, false, {}, {},
+                                                              isInteractive}).first;
         if (!SetProcessAffinityMask(it->second.process.get(), effective)) {
             affinityApplied_.erase(it);
             return;
@@ -2067,8 +2361,20 @@ private:
         UniqueHandle process;
         DWORD_PTR original;
         DWORD_PTR applied;
+        bool cpuSets = false;               // true: CPU Sets assignment instead of a hard affinity mask
+        std::vector<ULONG> originalSets{};  // CPU Sets before we touched them (always empty when we apply)
+        std::vector<ULONG> appliedSets{};   // sorted CPU Set IDs we assigned
+        bool interactive = false;           // DWM lane entry; never released by adaptive mode
     };
     std::unordered_map<uint32_t, OwnedAffinity> affinityApplied_;
+    struct OwnedIdeal {
+        UniqueHandle thread;
+        PROCESSOR_NUMBER original;
+    };
+    std::unordered_map<uint32_t, OwnedIdeal> idealApplied_;
+    StressGate stressGate_;
+    std::vector<ULONG> workloadSetIds_;
+    DWORD_PTR workloadSetIdsMask_ = 0;
     std::unordered_set<uint32_t> powerThrottleDisabledPids_;
     std::unordered_set<uint32_t> accessDeniedPids_;
     std::unordered_set<uint32_t> accessDeniedTids_;
