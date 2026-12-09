@@ -694,7 +694,7 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "adaptive_isolation = 0\n"
       << "# Stalling means DwmFlush cadence below this fraction of the compositor target (0.50 - 0.95)\n"
       << "adaptive_hz_ratio = 0.75\n"
-      << "# Also hint the hot dwm.exe thread toward the reserved lane's primary logical CPU\n"
+      << "# Hint the hot dwm.exe thread toward the reserved lane's primary logical CPU\n"
       << "dwm_ideal_processor = 0\n";
 }
 
