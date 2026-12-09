@@ -48,7 +48,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.1.3
+// WinCompositorGuard v1.1.4
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -62,8 +62,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.3";
-inline constexpr const char*    APP_VERSION_A    = "1.1.3";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.4";
+inline constexpr const char*    APP_VERSION_A    = "1.1.4";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -561,9 +561,13 @@ struct GuardConfig {
     double autoIsolatePrivMb = 512.0;   // MB private commit
     double runawayThreadCpuPct = 65.0;
     int runawayTicksBeforeDemote = 2;
-    double dwmHealCpuThreshold = 88.0;
-    double dwmHealHzRatio = 0.35;
+    double dwmHealCpuThreshold = 60.0;
+    double dwmHealHzRatio = 0.45;
     double dwmHealSeconds = 12.0;
+    double dwmDegradedCpuThreshold = 35.0;
+    double dwmDegradedHzRatio = 0.78;
+    double dwmDegradedSeconds = 15.0;
+    double dwmHealCooldownSec = 60.0;
 
     // Protected OS interactive processes (never isolated away from Interactive Core, never demoted)
     std::unordered_set<std::wstring> interactiveLaneProcs = {
@@ -581,8 +585,10 @@ struct GuardConfig {
 
     // Background compilers / build tools automatically throttled to IDLE + EcoQoS (editable in config.ini)
     std::unordered_set<std::wstring> compilerThrottleProcs = {
-        L"rustc.exe", L"cargo.exe", L"cl.exe", L"link.exe", L"lld.exe",
-        L"lld-link.exe", L"gcc.exe", L"g++.exe", L"clang.exe", L"clang++.exe",
+        L"rustc.exe", L"cargo.exe", L"cargo-clippy.exe", L"build-script-main.exe",
+        L"build-script-build.exe", L"rust-analyzer-proc-macro-srv.exe",
+        L"cl.exe", L"link.exe", L"lld.exe", L"lld-link.exe",
+        L"gcc.exe", L"g++.exe", L"clang.exe", L"clang++.exe",
         L"msbuild.exe", L"ninja.exe"
     };
 
@@ -654,7 +660,7 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "# Automatically pause core isolation while any of these run (e.g. blender.exe,cinebench.exe)\n"
       << "auto_pause_processes =\n"
       << "# Editable list of background compilers throttled to IDLE + EcoQoS\n"
-      << "compiler_processes = rustc.exe,cargo.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe\n"
+      << "compiler_processes = rustc.exe,cargo.exe,cargo-clippy.exe,build-script-main.exe,build-script-build.exe,rust-analyzer-proc-macro-srv.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe\n"
       << "# Editable list of unfocused compute/transcode apps capped to BELOW_NORMAL WDDM GPU priority\n"
       << "low_gpu_processes = python.exe,pythonw.exe,ollama.exe,llama-server.exe,ffmpeg.exe,handbrakecli.exe\n"
       << "# Extra user apps with global keyboard/mouse hooks to protect from Idle demotion (e.g. discord.exe,autohotkey64.exe)\n"
@@ -1421,6 +1427,7 @@ static const ProcSample* find_local_dwm(
 struct DwmCpu {
     DwmThread hotThread;
     double hotThreadPct = 0.0;
+    double totalCpuPct = 0.0;
 };
 
 static DwmCpu sample_dwm_cpu(const ProcSample* before, const ProcSample* after, double seconds) {
@@ -1435,7 +1442,11 @@ static DwmCpu sample_dwm_cpu(const ProcSample* before, const ProcSample* after, 
             thread.totalTime100ns <= previous->second.totalTime100ns) continue;
 
         double pct = (thread.totalTime100ns - previous->second.totalTime100ns) / (seconds * 100000.0);
-        if (pct > cpu.hotThreadPct) cpu = {{dwm_identity(*after), tid, thread.creationTime}, pct};
+        cpu.totalCpuPct += pct;
+        if (pct > cpu.hotThreadPct) {
+            cpu.hotThread = {dwm_identity(*after), tid, thread.creationTime};
+            cpu.hotThreadPct = pct;
+        }
     }
     return cpu;
 }
@@ -1596,6 +1607,7 @@ public:
                     autoPauseProcName_ = activeAutoPauseApp;
                     cfg_.paused.store(true);
                     dwmStall_.reset();
+                    dwmDegraded_.reset();
                     observeDwmAfterMs_ = qpc_now_ms();
                     log("AUTO-PAUSE: Detected " + wide_to_utf8(activeAutoPauseApp) +
                         " -> restored affinities for full all-core throughput.");
@@ -1746,27 +1758,53 @@ public:
         if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || !cfg_.autoHealDwm ||
             shutdown_pending() || startMs <= observeDwmAfterMs_) {
             dwmStall_.reset();
+            dwmDegraded_.reset();
             return;
         }
 
         const double refHz = (comp.dwmTargetHz > 30.0)
             ? comp.dwmTargetHz
             : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
-        const bool unhealthy = comp.valid && comp.dwmHz > 0.0 && refHz > 30.0 &&
-            cpu.hotThreadPct >= cfg_.dwmHealCpuThreshold && comp.dwmHz / refHz < cfg_.dwmHealHzRatio;
+        const bool validClock = comp.valid && comp.dwmHz > 0.0 && refHz > 30.0;
+        const double ratio = validClock ? (comp.dwmHz / refHz) : 1.0;
 
-        if (dwmStall_.observe(cpu.hotThread, unhealthy, startMs, endMs, qpc_now_ms(), cfg_.dwmHealSeconds)) {
-            log("AUTO-HEAL: DWM stalled (" + std::to_string((int)comp.dwmHz) + "Hz / " +
-                std::to_string((int)refHz) + "Hz, hot thread " + std::to_string(cpu.hotThread.tid) +
-                " at " + std::to_string((int)cpu.hotThreadPct) + "%). Checking recovery target...");
+        // Tier 1: Severe DWM stall (e.g. < 45% of refresh rate + high DWM CPU)
+        const bool severeStall = validClock && ratio < cfg_.dwmHealHzRatio &&
+            (cpu.hotThreadPct >= cfg_.dwmHealCpuThreshold || cpu.totalCpuPct >= cfg_.dwmHealCpuThreshold + 15.0);
+
+        // Tier 2: Sustained degraded DWM spin/leak (e.g. < 78% refresh rate + >= 35% hot thread or >= 45% total CPU).
+        // Healthy VRR/G-Sync or idle displays keep DWM CPU under ~10%, avoiding false triggers.
+        const bool degradedSpin = validClock && ratio < cfg_.dwmDegradedHzRatio &&
+            (cpu.hotThreadPct >= cfg_.dwmDegradedCpuThreshold || cpu.totalCpuPct >= cfg_.dwmDegradedCpuThreshold + 10.0);
+
+        const double nowMs = qpc_now_ms();
+        const bool triggerSevere = dwmStall_.observe(
+            cpu.hotThread, severeStall, startMs, endMs, nowMs, cfg_.dwmHealSeconds);
+        const DwmThread processKey = cpu.hotThread.tid
+            ? DwmThread{cpu.hotThread.process, 1, 1}
+            : DwmThread{};
+        const bool triggerDegraded = dwmDegraded_.observe(
+            processKey, degradedSpin, startMs, endMs, nowMs,
+            std::max(cfg_.dwmHealSeconds, cfg_.dwmDegradedSeconds));
+
+        if (triggerSevere || triggerDegraded) {
+            log(std::string("AUTO-HEAL: DWM ") + (triggerSevere ? "stalled (" : "degraded spin (") +
+                std::to_string((int)comp.dwmHz) + "Hz / " + std::to_string((int)refHz) +
+                "Hz, hot thread " + std::to_string(cpu.hotThread.tid) + " at " +
+                std::to_string((int)cpu.hotThreadPct) + "%, total " +
+                std::to_string((int)cpu.totalCpuPct) + "%). Checking recovery target...");
             dwmStall_.reset();
-            restart_dwm_unlocked(&cpu.hotThread, endMs);
+            dwmDegraded_.reset();
+            if (restart_dwm_unlocked(&cpu.hotThread, endMs) == DwmRestart::Restarted) {
+                observeDwmAfterMs_ = qpc_now_ms() + cfg_.dwmHealCooldownSec * 1000.0;
+            }
         }
     }
 
     DwmRestart restart_dwm_cleanly() {
         std::lock_guard<std::mutex> lk(mu_);
         dwmStall_.reset();
+        dwmDegraded_.reset();
         const auto result = restart_dwm_unlocked();
         observeDwmAfterMs_ = qpc_now_ms();
         return result;
@@ -1776,6 +1814,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         cfg_.paused.store(true);
         dwmStall_.reset();
+        dwmDegraded_.reset();
         const bool allRestored = restore_owned_affinities_unlocked();
         observeDwmAfterMs_ = qpc_now_ms();
         if (!allRestored) {
@@ -1828,6 +1867,7 @@ public:
         cfg_.autoPauseProcs = std::move(fresh.autoPauseProcs);
         topo_ = freshTopo;
         dwmStall_.reset();
+        dwmDegraded_.reset();
         observeDwmAfterMs_ = qpc_now_ms();
         log("Reloaded config.ini live.");
         return true;
@@ -2075,6 +2115,7 @@ private:
     std::vector<ActionLogEntry> logs_;
     int totalNeutralized_ = 0;
     DwmStall dwmStall_;
+    DwmStall dwmDegraded_;
     double observeDwmAfterMs_ = 0.0;
     bool userPaused_ = false;
     bool autoPaused_ = false;

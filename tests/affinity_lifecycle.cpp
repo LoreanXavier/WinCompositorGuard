@@ -183,9 +183,8 @@ public:
     UniqueHandle shutdown{CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle};
     StabilityEngine engine{cfg, CpuTopology{}, true, shutdown.get()};
 
-private:
     DwmCpu cpu{};
-    const CompositorStats stats{.dwmHz = 10.0, .dwmTargetHz = 60.0, .valid = true};
+    CompositorStats stats{.dwmHz = 10.0, .dwmTargetHz = 60.0, .valid = true};
 };
 
 void test_observe_dwm() {
@@ -264,6 +263,29 @@ void test_observe_dwm() {
         check(ResetEvent(test.shutdown.get()), "clear auto-heal shutdown event");
         test.observe();
         test.expect_no_recovery("shutdown observations contributed to auto-heal");
+        test.expect_restart();
+    }
+    {
+        // Healthy VRR/G-Sync (reduced Hz, low DWM CPU) must never trigger degraded auto-heal.
+        AutoHealTest test;
+        test.cfg.dwmDegradedSeconds = 0.01;
+        test.stats = {.dwmHz = 149.0, .dwmTargetHz = 240.0, .valid = true};
+        test.cpu.hotThreadPct = 7.0;
+        test.cpu.totalCpuPct = 7.0;
+        test.observe();
+        test.observe();
+        test.observe();
+        test.expect_no_recovery("low-CPU VRR cadence triggered degraded auto-heal");
+    }
+    {
+        // Sustained degraded DWM spin/leak (e.g. 149/240 Hz + 40% hot thread / 52% total CPU) must auto-heal.
+        AutoHealTest test;
+        test.cfg.dwmDegradedSeconds = 0.01;
+        test.stats = {.dwmHz = 149.0, .dwmTargetHz = 240.0, .valid = true};
+        test.cpu.hotThreadPct = 40.0;
+        test.cpu.totalCpuPct = 52.0;
+        test.observe();
+        test.expect_no_recovery("one degraded observation triggered auto-heal");
         test.expect_restart();
     }
 }
