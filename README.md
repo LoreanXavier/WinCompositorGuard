@@ -77,7 +77,7 @@ Same host (Windows 11 Pro 26200, Ryzen 7 7800X3D, RTX 3090, 2560x1440 @ 240 Hz, 
 3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/transcode apps configured in `low_gpu_processes` (default: Python, Ollama, llama-server, FFmpeg, HandBrakeCLI) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
 4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority >= 15` for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core.
 5. **Shell and input-hook anti-demotion + compiler governor.** Prevents core Windows shell/input processes (`sihost.exe`, `explorer.exe`, `TextInputHost.exe`, `ShellExperienceHost.exe`, `ctfmon.exe`) plus any user apps listed in `hook_protected_processes` from dropping below `NORMAL_PRIORITY_CLASS`, and sets background compiler workers (`compiler_processes` in `config.ini`) to `IDLE_PRIORITY_CLASS` with `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (EcoQoS).
-6. **Multi-monitor DWM collapse auto-heal.** A low-overhead background probe scans all active displays via `EnumDisplayDevicesW`, enumerates all DXGI adapters/outputs for VBlank and MPO telemetry (targeting the highest-refresh-rate display and auto-recovering after display hotplug/TDR), and reads the live DWM composition clock via `DwmGetCompositionTimingInfo`. On mixed refresh-rate setups (e.g. 60 Hz primary + 240 Hz secondary), stall detection compares `DwmFlush()` against the true DWM clock target so there are zero false alarms. Two-tier recovery triggers if consecutive probes show either a severe stall (`< 45%` of target clock with `>= 60%` hot-thread or `>= 75%` total DWM CPU for 12 seconds) or a sustained degraded spin/leak (`< 78%` of target clock with `>= 35%` hot-thread or `>= 45%` total DWM CPU for 15 seconds; healthy VRR/G-Sync stays well under 10% DWM CPU so it never false-triggers). The daemon verifies the local session's `dwm.exe` process and thread identities, restarts the compositor (Windows respawns a fresh compositor in ~300 ms without closing open apps), reapplies `REALTIME` GPU priority and core affinity, and enforces a 60-second anti-loop cooldown.
+6. **Multi-monitor DWM collapse auto-heal.** A low-overhead background probe scans all active displays via `EnumDisplayDevicesW`, enumerates all DXGI adapters/outputs for VBlank and MPO telemetry (targeting the highest-refresh-rate display and auto-recovering after display hotplug/TDR), and reads the live DWM composition clock via `DwmGetCompositionTimingInfo`. On mixed refresh-rate setups (e.g. 60 Hz primary + 240 Hz secondary), stall detection compares `DwmFlush()` against the true DWM clock target so there are zero false alarms. Two-tier recovery triggers if consecutive probes show either a severe stall (`< 45%` of target clock with `>= 60%` hot-thread or `>= 75%` total DWM CPU for 12 seconds) or a sustained degraded spin/leak (`< 78%` of target clock with `>= 35%` hot-thread or `>= 45%` total DWM CPU for 15 seconds; healthy VRR/G-Sync stays well under 10% DWM CPU so it never false-triggers). By default (`auto_heal_mode = countdown`), a non-focus-stealing bottom-right toast warns before healing (`Auto-healing DWM in 10s...`) with **Heal Now** and **Cancel** buttons (120-second snooze on cancel, auto-dismiss if DWM recovers on its own), then verifies the local session's `dwm.exe` identity, restarts the compositor (~300 ms blink, open apps stay running), reapplies `REALTIME` GPU priority and core affinity, and enforces a 60-second anti-loop cooldown.
 
 ## Install
 
@@ -125,6 +125,8 @@ isolate_interactive_core = 1
 prefer_e_core = 0
 dwm_core_mask = auto
 auto_heal_dwm = 1
+auto_heal_mode = countdown
+auto_heal_countdown_seconds = 10
 dwm_heal_seconds = 12
 neutralize_runaway_prio15 = 1
 enforce_gpu_priorities = 1
@@ -135,7 +137,7 @@ auto_isolate_private_mb = 512
 runaway_thread_cpu_pct = 65
 excluded_processes =
 auto_pause_processes =
-compiler_processes = rustc.exe,cargo.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe
+compiler_processes = rustc.exe,cargo.exe,cargo-clippy.exe,build-script-main.exe,build-script-build.exe,rust-analyzer-proc-macro-srv.exe,cl.exe,link.exe,lld.exe,lld-link.exe,gcc.exe,g++.exe,clang.exe,clang++.exe,msbuild.exe,ninja.exe
 low_gpu_processes = python.exe,pythonw.exe,ollama.exe,llama-server.exe,ffmpeg.exe,handbrakecli.exe
 hook_protected_processes =
 ```

@@ -48,7 +48,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.1.4
+// WinCompositorGuard v1.1.5
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -62,16 +62,18 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.4";
-inline constexpr const char*    APP_VERSION_A    = "1.1.4";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.5";
+inline constexpr const char*    APP_VERSION_A    = "1.1.5";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
 using UniqueHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
 
 // Tray & menu IDs
-constexpr UINT WM_TRAYICON             = WM_APP + 1;
-constexpr UINT ID_TRAY_ICON            = 1001;
+constexpr UINT WM_TRAYICON              = WM_APP + 1;
+constexpr UINT WM_WCG_SHOW_HEAL_TOAST   = WM_APP + 2;
+constexpr UINT WM_WCG_CANCEL_HEAL_TOAST = WM_APP + 3;
+constexpr UINT ID_TRAY_ICON             = 1001;
 constexpr UINT ID_MENU_STATUS          = 2001;
 constexpr UINT ID_MENU_DASHBOARD       = 2002;
 constexpr UINT ID_MENU_AUTOSTART       = 2003;
@@ -87,8 +89,9 @@ constexpr UINT ID_MENU_AUTOUPDATE      = 2012;
 constexpr UINT ID_MENU_CHECK_UPDATE    = 2013;
 constexpr UINT ID_MENU_RELOAD_CONFIG   = 2014;
 
-inline constexpr const wchar_t* GITHUB_REPO_W = L"LoreanXavier/WinCompositorGuard";
-inline constexpr const wchar_t* TRAY_WND_CLASS = L"WinCompositorGuardTrayWnd";
+inline constexpr const wchar_t* GITHUB_REPO_W   = L"LoreanXavier/WinCompositorGuard";
+inline constexpr const wchar_t* TRAY_WND_CLASS  = L"WinCompositorGuardTrayWnd";
+inline constexpr const wchar_t* TOAST_WND_CLASS = L"WinCompositorGuardHealToast";
 
 // ---------------------------------------------------------------------------
 // Undocumented NT & WDDM APIs resolved dynamically
@@ -544,10 +547,14 @@ static CpuTopology detect_cpu_topology(bool preferECore) {
 
 static std::atomic<bool> g_stop{false};
 
+enum class AutoHealMode { Countdown, Notify, Immediate, Off };
+
 struct GuardConfig {
     bool monitorOnly = false;
     std::atomic<bool> paused{false};
     bool autoHealDwm = true;
+    AutoHealMode autoHealMode = AutoHealMode::Countdown;
+    int autoHealCountdownSec = 10;
     bool isolateInteractiveCore = true;
     bool preferECore = false;
     bool neutralizeRunawayPrio15 = true;
@@ -647,6 +654,9 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "# Set to 'auto' or a hex CPU mask (e.g. 0xC000) to override DWM core selection\n"
       << "dwm_core_mask = auto\n"
       << "auto_heal_dwm = 1\n"
+      << "# auto_heal_mode: countdown (10s toast before heal), notify (toast only), immediate (silent), off\n"
+      << "auto_heal_mode = countdown\n"
+      << "auto_heal_countdown_seconds = 10\n"
       << "dwm_heal_seconds = 12\n"
       << "neutralize_runaway_prio15 = 1\n"
       << "enforce_gpu_priorities = 1\n"
@@ -697,6 +707,23 @@ static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = 
                 }
             }
             else if (key == L"auto_heal_dwm") cfg.autoHealDwm = asBool();
+            else if (key == L"auto_heal_mode") {
+                std::wstring lv = to_lower(val);
+                if (lv == L"countdown") cfg.autoHealMode = AutoHealMode::Countdown;
+                else if (lv == L"notify") cfg.autoHealMode = AutoHealMode::Notify;
+                else if (lv == L"immediate" || lv == L"silent") cfg.autoHealMode = AutoHealMode::Immediate;
+                else if (lv == L"off" || lv == L"0" || lv == L"false") {
+                    cfg.autoHealMode = AutoHealMode::Off;
+                    cfg.autoHealDwm = false;
+                }
+            }
+            else if (key == L"auto_heal_countdown_seconds") {
+                size_t parsed = 0;
+                int secs = std::stoi(val, &parsed);
+                if (parsed == val.size()) {
+                    cfg.autoHealCountdownSec = std::clamp(secs, 3, 60);
+                }
+            }
             else if (key == L"dwm_heal_seconds") {
                 size_t parsed = 0;
                 double seconds = std::stod(val, &parsed);
@@ -1424,6 +1451,16 @@ static const ProcSample* find_local_dwm(
     return local;
 }
 
+struct PendingHealInfo {
+    double dwmHz = 0.0;
+    double refHz = 0.0;
+    double cpuPct = 0.0;
+    bool severe = false;
+    bool notifyOnly = false;
+    int countdownSec = 10;
+    bool previewOnly = false;
+};
+
 struct DwmCpu {
     DwmThread hotThread;
     double hotThreadPct = 0.0;
@@ -1753,9 +1790,48 @@ public:
         return sum;
     }
 
+    void set_heal_toast_hwnd(HWND hwnd) {
+        std::lock_guard<std::mutex> lk(mu_);
+        healToastHwnd_ = hwnd;
+    }
+
+    std::optional<PendingHealInfo> pending_heal_info() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pendingHeal_;
+    }
+
+    DwmRestart confirm_pending_auto_heal() {
+        std::lock_guard<std::mutex> lk(mu_);
+        pendingHeal_.reset();
+        pendingHealthyStreak_ = 0;
+        dwmStall_.reset();
+        dwmDegraded_.reset();
+        if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || shutdown_pending()) {
+            return DwmRestart::Failed;
+        }
+        const auto result = restart_dwm_unlocked();
+        if (result == DwmRestart::Restarted) {
+            observeDwmAfterMs_ = qpc_now_ms() + cfg_.dwmHealCooldownSec * 1000.0;
+        } else {
+            observeDwmAfterMs_ = qpc_now_ms();
+        }
+        return result;
+    }
+
+    void cancel_pending_auto_heal() {
+        std::lock_guard<std::mutex> lk(mu_);
+        pendingHeal_.reset();
+        pendingHealthyStreak_ = 0;
+        dwmStall_.reset();
+        dwmDegraded_.reset();
+        observeDwmAfterMs_ = qpc_now_ms() + 120000.0;
+        log("AUTO-HEAL: Canceled by user (snoozed for 120s).");
+    }
+
     void observe_dwm(const DwmCpu& cpu, const CompositorStats& comp, double startMs, double endMs) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || !cfg_.autoHealDwm ||
+            cfg_.autoHealMode == AutoHealMode::Off ||
             shutdown_pending() || startMs <= observeDwmAfterMs_) {
             dwmStall_.reset();
             dwmDegraded_.reset();
@@ -1777,6 +1853,20 @@ public:
         const bool degradedSpin = validClock && ratio < cfg_.dwmDegradedHzRatio &&
             (cpu.hotThreadPct >= cfg_.dwmDegradedCpuThreshold || cpu.totalCpuPct >= cfg_.dwmDegradedCpuThreshold + 10.0);
 
+        if (pendingHeal_.has_value()) {
+            if (!severeStall && !degradedSpin) {
+                if (++pendingHealthyStreak_ >= 2) {
+                    pendingHeal_.reset();
+                    pendingHealthyStreak_ = 0;
+                    if (healToastHwnd_) PostMessageW(healToastHwnd_, WM_WCG_CANCEL_HEAL_TOAST, 0, 0);
+                    log("AUTO-HEAL: DWM recovered on its own -> canceled countdown.");
+                }
+            } else {
+                pendingHealthyStreak_ = 0;
+            }
+            return;
+        }
+
         const double nowMs = qpc_now_ms();
         const bool triggerSevere = dwmStall_.observe(
             cpu.hotThread, severeStall, startMs, endMs, nowMs, cfg_.dwmHealSeconds);
@@ -1788,13 +1878,31 @@ public:
             std::max(cfg_.dwmHealSeconds, cfg_.dwmDegradedSeconds));
 
         if (triggerSevere || triggerDegraded) {
+            dwmStall_.reset();
+            dwmDegraded_.reset();
+            if (healToastHwnd_ && (cfg_.autoHealMode == AutoHealMode::Countdown ||
+                                   cfg_.autoHealMode == AutoHealMode::Notify)) {
+                pendingHeal_ = PendingHealInfo{
+                    comp.dwmHz,
+                    refHz,
+                    std::max(cpu.hotThreadPct, cpu.totalCpuPct),
+                    triggerSevere,
+                    cfg_.autoHealMode == AutoHealMode::Notify,
+                    cfg_.autoHealCountdownSec,
+                    false
+                };
+                pendingHealthyStreak_ = 0;
+                log(std::string("AUTO-HEAL: DWM ") + (triggerSevere ? "stalled (" : "degraded spin (") +
+                    std::to_string((int)comp.dwmHz) + "Hz / " + std::to_string((int)refHz) +
+                    "Hz, CPU " + std::to_string((int)pendingHeal_->cpuPct) + "%) -> showing notification toast.");
+                PostMessageW(healToastHwnd_, WM_WCG_SHOW_HEAL_TOAST, 0, 0);
+                return;
+            }
             log(std::string("AUTO-HEAL: DWM ") + (triggerSevere ? "stalled (" : "degraded spin (") +
                 std::to_string((int)comp.dwmHz) + "Hz / " + std::to_string((int)refHz) +
                 "Hz, hot thread " + std::to_string(cpu.hotThread.tid) + " at " +
                 std::to_string((int)cpu.hotThreadPct) + "%, total " +
                 std::to_string((int)cpu.totalCpuPct) + "%). Checking recovery target...");
-            dwmStall_.reset();
-            dwmDegraded_.reset();
             if (restart_dwm_unlocked(&cpu.hotThread, endMs) == DwmRestart::Restarted) {
                 observeDwmAfterMs_ = qpc_now_ms() + cfg_.dwmHealCooldownSec * 1000.0;
             }
@@ -1803,6 +1911,8 @@ public:
 
     DwmRestart restart_dwm_cleanly() {
         std::lock_guard<std::mutex> lk(mu_);
+        pendingHeal_.reset();
+        pendingHealthyStreak_ = 0;
         dwmStall_.reset();
         dwmDegraded_.reset();
         const auto result = restart_dwm_unlocked();
@@ -1813,6 +1923,11 @@ public:
     bool set_paused(bool paused) {
         std::lock_guard<std::mutex> lk(mu_);
         cfg_.paused.store(true);
+        if (pendingHeal_.has_value()) {
+            pendingHeal_.reset();
+            pendingHealthyStreak_ = 0;
+            if (healToastHwnd_) PostMessageW(healToastHwnd_, WM_WCG_CANCEL_HEAL_TOAST, 0, 0);
+        }
         dwmStall_.reset();
         dwmDegraded_.reset();
         const bool allRestored = restore_owned_affinities_unlocked();
@@ -1849,6 +1964,8 @@ public:
             restore_owned_affinities_unlocked();
         }
         cfg_.autoHealDwm = fresh.autoHealDwm;
+        cfg_.autoHealMode = fresh.autoHealMode;
+        cfg_.autoHealCountdownSec = fresh.autoHealCountdownSec;
         cfg_.isolateInteractiveCore = fresh.isolateInteractiveCore;
         cfg_.preferECore = fresh.preferECore;
         cfg_.neutralizeRunawayPrio15 = fresh.neutralizeRunawayPrio15;
@@ -2116,6 +2233,9 @@ private:
     int totalNeutralized_ = 0;
     DwmStall dwmStall_;
     DwmStall dwmDegraded_;
+    HWND healToastHwnd_ = nullptr;
+    std::optional<PendingHealInfo> pendingHeal_;
+    int pendingHealthyStreak_ = 0;
     double observeDwmAfterMs_ = 0.0;
     bool userPaused_ = false;
     bool autoPaused_ = false;
@@ -2704,6 +2824,431 @@ static void print_dashboard(
 }
 
 // ---------------------------------------------------------------------------
+// Native Win32 Auto-Heal Countdown Toast (zero focus steal, Win11 Fluent Dark)
+// ---------------------------------------------------------------------------
+
+class HealToastWindow {
+public:
+    enum class Result { None, HealNow, Canceled, TimedOut };
+
+    void show(HINSTANCE hInst, const PendingHealInfo& info, StabilityEngine* engine, bool quitOnClose = false) {
+        dismiss();
+        hInst_ = hInst;
+        info_ = info;
+        engine_ = engine;
+        quitOnClose_ = quitOnClose;
+        result_ = Result::None;
+        hoverBtn_ = 0;
+        pressedBtn_ = 0;
+        trackingMouse_ = false;
+        feedbackUntilMs_ = 0.0;
+        feedbackText_.clear();
+
+        static bool classRegistered = false;
+        if (!classRegistered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = wnd_proc_static;
+            wc.hInstance = hInst_;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = TOAST_WND_CLASS;
+            RegisterClassExW(&wc);
+            classRegistered = true;
+        }
+
+        // Determine monitor DPI cleanly (Win10 1607+ GetDpiForSystem fallback)
+        dpi_ = 96;
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            using PFN_GetDpiForSystem = UINT(WINAPI*)();
+            if (auto fn = reinterpret_cast<PFN_GetDpiForSystem>(
+                    reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForSystem")))) {
+                UINT d = fn();
+                if (d >= 72 && d <= 480) dpi_ = static_cast<int>(d);
+            }
+        }
+
+        width_ = sx(404);
+        height_ = sx(152);
+
+        RECT wa{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        targetX_ = wa.right - width_ - sx(16);
+        targetY_ = wa.bottom - height_ - sx(16);
+
+        hwnd_ = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            TOAST_WND_CLASS,
+            L"WinCompositorGuard Auto-Heal",
+            WS_POPUP,
+            targetX_, targetY_ + sx(10), width_, height_,
+            nullptr, nullptr, hInst_, this);
+
+        if (!hwnd_) return;
+
+        // Re-query per-monitor DPI if available
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            using PFN_GetDpiForWindow = UINT(WINAPI*)(HWND);
+            if (auto fn = reinterpret_cast<PFN_GetDpiForWindow>(
+                    reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")))) {
+                UINT d = fn(hwnd_);
+                if (d >= 72 && d <= 480 && static_cast<int>(d) != dpi_) {
+                    dpi_ = static_cast<int>(d);
+                    width_ = sx(404);
+                    height_ = sx(152);
+                    targetX_ = wa.right - width_ - sx(16);
+                    targetY_ = wa.bottom - height_ - sx(16);
+                    SetWindowPos(hwnd_, HWND_TOPMOST, targetX_, targetY_ + sx(10), width_, height_,
+                                 SWP_NOACTIVATE | SWP_NOZORDER);
+                }
+            }
+        }
+
+        // Match docs/architecture.svg & docs/benchmark.svg: #0a0c10 canvas + crisp #222730 1px hairline border
+        BOOL darkMode = TRUE;
+        DwmSetWindowAttribute(hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
+        DWORD cornerPref = 3 /*DWMWCP_ROUNDSMALL*/;
+        DwmSetWindowAttribute(hwnd_, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &cornerPref, sizeof(cornerPref));
+        COLORREF borderCol = RGB(34, 39, 48); // #222730
+        DwmSetWindowAttribute(hwnd_, 34 /*DWMWA_BORDER_COLOR*/, &borderCol, sizeof(borderCol));
+
+        update_layout();
+        startMs_ = qpc_now_ms();
+        totalMs_ = static_cast<double>(std::max(1, info_.countdownSec)) * 1000.0;
+        SetLayeredWindowAttributes(hwnd_, 0, 1, LWA_ALPHA);
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd_);
+        SetTimer(hwnd_, 1, 33, nullptr); // ~30 FPS smooth progress & fade
+    }
+
+    void dismiss() {
+        if (hwnd_) {
+            HWND h = hwnd_;
+            hwnd_ = nullptr;
+            KillTimer(h, 1);
+            DestroyWindow(h);
+        }
+    }
+
+    bool is_open() const { return hwnd_ != nullptr && IsWindow(hwnd_); }
+    HWND hwnd() const { return hwnd_; }
+    Result last_result() const { return result_; }
+
+private:
+    int sx(int px) const { return MulDiv(px, dpi_, 96); }
+
+    void update_layout() {
+        int pad = sx(18);
+        int btnH = sx(28);
+        int btnY = height_ - sx(14) - btnH;
+        int healW = sx(96);
+        int cancelW = sx(80);
+        int gap = sx(8);
+        rcHeal_ = { width_ - pad - healW, btnY, width_ - pad, btnY + btnH };
+        rcCancel_ = { rcHeal_.left - gap - cancelW, btnY, rcHeal_.left - gap, btnY + btnH };
+    }
+
+    static LRESULT CALLBACK wnd_proc_static(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        HealToastWindow* self = nullptr;
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            self = reinterpret_cast<HealToastWindow*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        } else {
+            self = reinterpret_cast<HealToastWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        return self ? self->handle_msg(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    void finish(Result r) {
+        result_ = r;
+        if (info_.previewOnly) {
+            feedbackText_ = (r == Result::Canceled) ? L"Auto-heal canceled (demo)" : L"Auto-healing DWM now... (demo)";
+            feedbackUntilMs_ = qpc_now_ms() + 900.0;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        dismiss();
+        if (engine_) {
+            if (r == Result::Canceled) {
+                engine_->cancel_pending_auto_heal();
+            } else if (r == Result::HealNow || r == Result::TimedOut) {
+                engine_->confirm_pending_auto_heal();
+            }
+        }
+        if (quitOnClose_) PostQuitMessage(0);
+    }
+
+    LRESULT handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_MOUSEACTIVATE) {
+            return MA_NOACTIVATE; // Never steal focus from games or active windows!
+        }
+        if (msg == WM_TIMER && wParam == 1) {
+            double now = qpc_now_ms();
+            if (feedbackUntilMs_ > 0.0) {
+                if (now >= feedbackUntilMs_) {
+                    dismiss();
+                    if (quitOnClose_) PostQuitMessage(0);
+                }
+                return 0;
+            }
+            double elapsed = now - startMs_;
+            // Smooth 180 ms fade-in + slide-up animation
+            if (elapsed <= 200.0) {
+                double t = std::clamp(elapsed / 180.0, 0.0, 1.0);
+                double ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                BYTE alpha = static_cast<BYTE>(std::lround(248.0 * ease));
+                int curY = targetY_ + static_cast<int>(std::lround(sx(12) * (1.0 - ease)));
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                SetWindowPos(hwnd, HWND_TOPMOST, targetX_, curY, 0, 0,
+                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+            } else {
+                SetLayeredWindowAttributes(hwnd, 0, 248, LWA_ALPHA);
+            }
+
+            if (!info_.notifyOnly && elapsed >= totalMs_) {
+                finish(Result::TimedOut);
+                return 0;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            POINT pt{ (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            int newHover = 0;
+            if (PtInRect(&rcHeal_, pt)) newHover = 1;
+            else if (PtInRect(&rcCancel_, pt)) newHover = 2;
+            if (!trackingMouse_) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                trackingMouse_ = true;
+            }
+            if (newHover != hoverBtn_) {
+                hoverBtn_ = newHover;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSELEAVE) {
+            trackingMouse_ = false;
+            if (hoverBtn_ != 0 || pressedBtn_ != 0) {
+                hoverBtn_ = 0;
+                pressedBtn_ = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (msg == WM_SETCURSOR) {
+            if (LOWORD(lParam) == HTCLIENT && hoverBtn_ != 0) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        if (msg == WM_LBUTTONDOWN) {
+            POINT pt{ (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            if (PtInRect(&rcHeal_, pt)) pressedBtn_ = 1;
+            else if (PtInRect(&rcCancel_, pt)) pressedBtn_ = 2;
+            else pressedBtn_ = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP) {
+            POINT pt{ (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            int hit = 0;
+            if (PtInRect(&rcHeal_, pt)) hit = 1;
+            else if (PtInRect(&rcCancel_, pt)) hit = 2;
+            int wasPressed = pressedBtn_;
+            pressedBtn_ = 0;
+            if (hit == 1 && wasPressed == 1 && feedbackUntilMs_ == 0.0) {
+                finish(Result::HealNow);
+            } else if (hit == 2 && wasPressed == 2 && feedbackUntilMs_ == 0.0) {
+                finish(Result::Canceled);
+            } else {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            paint(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static void fill_box(HDC dc, RECT r, COLORREF fill, COLORREF border, bool hasBorder) {
+        HBRUSH br = CreateSolidBrush(fill);
+        FillRect(dc, &r, br);
+        DeleteObject(br);
+        if (hasBorder) {
+            HBRUSH bBr = CreateSolidBrush(border);
+            FrameRect(dc, &r, bBr);
+            DeleteObject(bBr);
+        }
+    }
+
+    HFONT make_font(int ptPx, int weight, const wchar_t* face = L"Segoe UI") const {
+        return CreateFontW(
+            -sx(ptPx), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+    }
+
+    void paint(HDC screenDc) {
+        // Palette taken verbatim from docs/architecture.svg & docs/benchmark.svg:
+        // #0a0c10 void | #12161d surface | #222730 hairline | #2b313c track/hover
+        // #3b434e active border | #5c6570 muted | #8b949e secondary | #e8edf2 primary | #f0f4f8 stark accent
+        constexpr COLORREF cVoid       = RGB(10, 12, 16);    // #0a0c10
+        constexpr COLORREF cSurface    = RGB(18, 22, 29);    // #12161d
+        constexpr COLORREF cHairline   = RGB(34, 39, 48);    // #222730
+        constexpr COLORREF cHover      = RGB(30, 35, 45);
+        constexpr COLORREF cTrack      = RGB(43, 49, 60);    // #2b313c
+        constexpr COLORREF cBorderHi   = RGB(59, 67, 78);    // #3b434e
+        constexpr COLORREF cMuted      = RGB(92, 101, 112);  // #5c6570
+        constexpr COLORREF cSecondary  = RGB(139, 148, 158); // #8b949e
+        constexpr COLORREF cPrimary    = RGB(232, 237, 242); // #e8edf2
+        constexpr COLORREF cStark      = RGB(240, 244, 248); // #f0f4f8
+
+        HDC dc = CreateCompatibleDC(screenDc);
+        HBITMAP bmp = CreateCompatibleBitmap(screenDc, width_, height_);
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+
+        // Deep #0a0c10 void background
+        RECT full{ 0, 0, width_, height_ };
+        fill_box(dc, full, cVoid, 0, false);
+
+        SetBkMode(dc, TRANSPARENT);
+        int pad = sx(18);
+
+        HFONT fHeader = make_font(12, FW_BOLD);
+        HFONT fTitle  = make_font(15, FW_BOLD);
+        HFONT fSub    = make_font(11, FW_NORMAL);
+        HFONT fMono   = make_font(11, FW_SEMIBOLD, L"Consolas");
+        HFONT fTag    = make_font(10, FW_BOLD, L"Consolas");
+        HFONT fBtn    = make_font(11, FW_BOLD);
+
+        // Header row (matching architecture.svg / benchmark.svg top bar)
+        HGDIOBJ oldFont = SelectObject(dc, fHeader);
+        SetTextColor(dc, cPrimary);
+        RECT rcApp{ pad, sx(11), width_ / 2 + sx(10), sx(31) };
+        DrawTextW(dc, L"WinCompositorGuard", -1, &rcApp, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // Crisp rectangular metric cell on the right (#12161d fill + #222730 1px border)
+        wchar_t badge[64]{};
+        std::swprintf(badge, 64, L"%.0f/%.0f Hz | %.0f%% CPU", info_.dwmHz, info_.refHz, info_.cpuPct);
+        SelectObject(dc, fMono);
+        SIZE badgeSz{};
+        GetTextExtentPoint32W(dc, badge, static_cast<int>(std::wcslen(badge)), &badgeSz);
+        RECT rcBadge{ width_ - pad - badgeSz.cx - sx(14), sx(11), width_ - pad, sx(31) };
+        fill_box(dc, rcBadge, cSurface, cHairline, true);
+        SetTextColor(dc, cSecondary);
+        DrawTextW(dc, badge, -1, &rcBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        // Signature 1px #222730 horizontal hairline rule beneath header
+        RECT rcRule{ pad, sx(39), width_ - pad, sx(40) };
+        fill_box(dc, rcRule, cHairline, 0, false);
+
+        // Main headline with live countdown ("Auto-healing DWM in 10s...")
+        double elapsed = std::max(0.0, qpc_now_ms() - startMs_);
+        double frac = info_.notifyOnly ? 1.0 : std::clamp(1.0 - elapsed / totalMs_, 0.0, 1.0);
+        int secsLeft = info_.notifyOnly ? 0 : std::max(1, static_cast<int>(std::ceil((totalMs_ - elapsed) / 1000.0)));
+
+        wchar_t title[96]{};
+        if (!feedbackText_.empty()) {
+            wcsncpy_s(title, feedbackText_.c_str(), _TRUNCATE);
+        } else if (info_.notifyOnly) {
+            wcsncpy_s(title, info_.severe ? L"DWM compositor stalled" : L"DWM compositor degraded", _TRUNCATE);
+        } else {
+            std::swprintf(title, 96, L"Auto-healing DWM in %ds...", secsLeft);
+        }
+        SelectObject(dc, fTitle);
+        SetTextColor(dc, cPrimary);
+        RECT rcTitle{ pad, sx(48), width_ - pad, sx(70) };
+        DrawTextW(dc, title, -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // Subtitle in #8b949e
+        SelectObject(dc, fSub);
+        SetTextColor(dc, cSecondary);
+        RECT rcSub{ pad, sx(70), width_ - pad, sx(88) };
+        DrawTextW(dc, L"Brief ~300 ms screen blink, open apps stay running", -1, &rcSub,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // Signature benchmark.svg flat rectangular progress bar (#12161d track + #f0f4f8 stark fill)
+        RECT rcTrack{ pad, sx(95), width_ - pad, sx(101) };
+        fill_box(dc, rcTrack, cSurface, cHairline, true);
+        if (feedbackUntilMs_ == 0.0 && frac > 0.005) {
+            int innerW = (rcTrack.right - rcTrack.left) - 2;
+            int fillW = std::max(2, static_cast<int>(std::lround(innerW * frac)));
+            RECT rcFill{ rcTrack.left + 1, rcTrack.top + 1, rcTrack.left + 1 + fillW, rcTrack.bottom - 1 };
+            fill_box(dc, rcFill, cStark, 0, false);
+        }
+
+        // Bottom-left legend swatch + state label (matching benchmark.svg legend style)
+        int swatchY = rcHeal_.top + (rcHeal_.bottom - rcHeal_.top - sx(8)) / 2;
+        RECT rcSwatch{ pad, swatchY, pad + sx(8), swatchY + sx(8) };
+        fill_box(dc, rcSwatch, info_.severe ? cStark : cTrack, info_.severe ? cStark : cBorderHi, true);
+
+        SelectObject(dc, fTag);
+        SetTextColor(dc, cMuted);
+        RECT rcState{ pad + sx(14), rcHeal_.top, rcCancel_.left - sx(8), rcHeal_.bottom };
+        DrawTextW(dc, info_.severe ? L"DWM STALLED" : L"DWM DEGRADED", -1, &rcState,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // Cancel button (#12161d surface + #222730 border, matching architecture.svg workload cells)
+        COLORREF cancelFill = (pressedBtn_ == 2) ? cTrack :
+                              (hoverBtn_ == 2)   ? cHover : cSurface;
+        COLORREF cancelBdr  = (hoverBtn_ == 2 || pressedBtn_ == 2) ? cBorderHi : cHairline;
+        fill_box(dc, rcCancel_, cancelFill, cancelBdr, true);
+        SelectObject(dc, fBtn);
+        SetTextColor(dc, (hoverBtn_ == 2) ? cPrimary : cSecondary);
+        DrawTextW(dc, L"Cancel", -1, &rcCancel_, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        // Heal Now primary button (inverted #f0f4f8 stark block + #0a0c10 text, matching architecture.svg DWM cell)
+        COLORREF healFill = (pressedBtn_ == 1) ? RGB(208, 214, 222) :
+                            (hoverBtn_ == 1)   ? RGB(255, 255, 255) : cStark;
+        fill_box(dc, rcHeal_, healFill, healFill, true);
+        SetTextColor(dc, cVoid);
+        DrawTextW(dc, L"Heal Now", -1, &rcHeal_, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(dc, oldFont);
+        DeleteObject(fHeader);
+        DeleteObject(fTitle);
+        DeleteObject(fSub);
+        DeleteObject(fMono);
+        DeleteObject(fTag);
+        DeleteObject(fBtn);
+
+        BitBlt(screenDc, 0, 0, width_, height_, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+
+    HINSTANCE hInst_ = nullptr;
+    HWND hwnd_ = nullptr;
+    StabilityEngine* engine_ = nullptr;
+    PendingHealInfo info_{};
+    bool quitOnClose_ = false;
+    Result result_ = Result::None;
+    int dpi_ = 96;
+    int width_ = 396;
+    int height_ = 146;
+    int targetX_ = 0;
+    int targetY_ = 0;
+    RECT rcHeal_{};
+    RECT rcCancel_{};
+    int hoverBtn_ = 0;
+    int pressedBtn_ = 0;
+    bool trackingMouse_ = false;
+    double startMs_ = 0.0;
+    double totalMs_ = 10000.0;
+    double feedbackUntilMs_ = 0.0;
+    std::wstring feedbackText_;
+};
+
+// ---------------------------------------------------------------------------
 // Tray Application Context
 // ---------------------------------------------------------------------------
 
@@ -2718,6 +3263,8 @@ struct TrayContext {
     HICON iconRed = nullptr;
     HICON iconGray = nullptr;
     HWND hwnd = nullptr;
+    HINSTANCE hInst = nullptr;
+    HealToastWindow healToast;
     HANDLE shutdownRequest = nullptr;
     bool autoStartCached = false;
     bool cliNoCoreIso = false;
@@ -2867,6 +3414,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
                 }
                 case ID_MENU_HEAL_DWM_NOW: {
+                    g_tray->healToast.dismiss();
                     g_tray->engine->restart_dwm_cleanly();
                     break;
                 }
@@ -2886,6 +3434,16 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     break;
             }
         }
+        return 0;
+    }
+    if (msg == WM_WCG_SHOW_HEAL_TOAST && g_tray) {
+        if (auto info = g_tray->engine->pending_heal_info()) {
+            g_tray->healToast.show(g_tray->hInst, *info, g_tray->engine);
+        }
+        return 0;
+    }
+    if (msg == WM_WCG_CANCEL_HEAL_TOAST && g_tray) {
+        g_tray->healToast.dismiss();
         return 0;
     }
     if (msg == WM_TIMER && wParam == 1) {
@@ -3045,6 +3603,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     bool uninstallMode = false;
     bool healNowMode = false;
     bool helpMode = false;
+    bool previewToastMode = false;
+    bool previewToastSevere = false;
+    bool previewToastNotify = false;
     bool scheduledStart = false;
     bool disableCoreIsolation = false;
     std::optional<bool> autoHealOverride;
@@ -3062,6 +3623,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         else if (a == L"--auto-heal-dwm") autoHealOverride = true;
         else if (a == L"--no-auto-heal") autoHealOverride = false;
         else if (a == L"--no-core-iso") disableCoreIsolation = true;
+        else if (a == L"--preview-heal-toast") previewToastMode = true;
+        else if (a == L"--preview-heal-toast-severe") { previewToastMode = true; previewToastSevere = true; }
+        else if (a == L"--preview-heal-toast-notify") { previewToastMode = true; previewToastNotify = true; }
         else if (a == L"--help" || a == L"-h" || a == L"/?") helpMode = true;
     }
     if (argv) LocalFree(argv);
@@ -3069,6 +3633,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     if (helpMode) {
         attach_or_alloc_console(true);
         print_help();
+        return 0;
+    }
+
+    if (previewToastMode) {
+        PendingHealInfo demo{};
+        demo.dwmHz = previewToastSevere ? 58.0 : 149.0;
+        demo.refHz = 240.0;
+        demo.cpuPct = previewToastSevere ? 84.0 : 58.0;
+        demo.severe = previewToastSevere;
+        demo.notifyOnly = previewToastNotify;
+        demo.countdownSec = 10;
+        demo.previewOnly = true;
+
+        HealToastWindow toast;
+        toast.show(hInst, demo, nullptr, /*quitOnClose=*/true);
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        toast.dismiss();
         return 0;
     }
 
@@ -3213,7 +3798,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         ctx.compMon = &compMon;
         ctx.engine = &engine;
         ctx.hwnd = hwnd;
+        ctx.hInst = hInst;
         ctx.shutdownRequest = daemon->request();
+        engine.set_heal_toast_hwnd(hwnd);
         ctx.autoStartCached = is_autostart_installed();
         ctx.cliNoCoreIso = disableCoreIsolation;
         ctx.cliAutoHeal = autoHealOverride;
@@ -3260,6 +3847,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     SetEvent(stopWorker.get());
 
     if (hwnd) {
+        engine.set_heal_toast_hwnd(nullptr);
+        ctx.healToast.dismiss();
         KillTimer(hwnd, 1);
         Shell_NotifyIconW(NIM_DELETE, &ctx.nid);
         DestroyIcon(ctx.iconGreen);
