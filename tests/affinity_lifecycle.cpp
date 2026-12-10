@@ -424,6 +424,88 @@ void test_inherited_affinity(const TestMasks& masks) {
           "a child first seen after its launcher exited stayed confined");
 }
 
+// A process that will not take its cores back must never leave the guard stuck: Pause has to
+// stay reversible, and a mask the guard only inherited is not worth blocking Pause or Exit for.
+void test_refused_affinity_restore(const TestMasks& masks) {
+    auto cfg = test_config();
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create refused-restore shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+
+    Child launcher(L"idle");
+    set_mask(launcher, masks.baseline());
+    const Samples before{{launcher.pid, sample_for(launcher.pid)}};
+    engine.step(before, before, 1.0);
+    check(read_mask(launcher.handle()) == masks.oneWorkloadCpu, "launcher was not confined");
+
+    Child helper(L"idle"); // started by the confined launcher, e.g. a sandboxed web helper
+    set_mask(helper, masks.oneWorkloadCpu);
+    Samples after = before;
+    after.emplace(helper.pid, child_of(helper, launcher));
+    engine.step(before, after, 1.0);
+    check(engine.total_affinity_isolated() == 2, "the inherited mask was not taken into ownership");
+
+    // Only the inherited mask is refused: Pause completes and lets go of it.
+    engine.refuse_affinity_restore_for_test(helper.pid, true);
+    check(engine.set_paused(true), "an inherited mask that could not be widened blocked Pause");
+    check(read_mask(launcher.handle()) == masks.baseline(), "pause did not restore the launcher");
+    check(engine.total_affinity_isolated() == 0, "pause kept ownership of a mask it could not restore");
+    check(engine.set_paused(false) && !cfg.paused.load(), "resume failed after an inherited mask was let go");
+    engine.step(after, after, 1.0);
+    check(read_mask(launcher.handle()) == masks.oneWorkloadCpu, "launcher was not confined again after resume");
+
+    // A mask the guard set itself is refused: Pause reports it and stays paused, as before...
+    engine.refuse_affinity_restore_for_test(launcher.pid, true);
+    check(!engine.set_paused(true), "pause claimed success while a process was still confined");
+    check(cfg.paused.load(), "a failed restore did not leave enforcement paused");
+    check(read_mask(launcher.handle()) == masks.oneWorkloadCpu, "the refused process changed anyway");
+    // ...but the user can always switch the guard back on,
+    check(engine.set_paused(false) && !cfg.paused.load(), "a failed restore left the guard stuck paused");
+    // and a later pause completes by itself once the process cooperates.
+    check(!engine.set_paused(true), "second pause claimed success while a process was still confined");
+    engine.refuse_affinity_restore_for_test(launcher.pid, false);
+    engine.step(after, after, 1.0);
+    check(read_mask(launcher.handle()) == masks.baseline(), "a paused guard did not retry the restore");
+    check(engine.total_affinity_isolated() == 0, "the retried restore kept ownership");
+    check(cfg.paused.load(), "retrying a restore resumed enforcement by itself");
+}
+
+// Tray Exit (or a setup handoff) while one process will not take its cores back: the daemon
+// cannot exit, but it must stay usable instead of ending up switched off with no way back.
+void test_failed_shutdown(const TestMasks& masks) {
+    auto cfg = test_config();
+    UniqueHandle request(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!request, "create shutdown request event");
+    StabilityEngine engine(cfg, masks.topology(), true, request.get());
+
+    Child workload(L"idle");
+    set_mask(workload, masks.baseline());
+    const Samples samples{{workload.pid, sample_for(workload.pid)}};
+    engine.step(samples, samples, 1.0);
+    check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "workload was not confined");
+
+    engine.refuse_affinity_restore_for_test(workload.pid, true);
+    check(SetEvent(request.get()), "request shutdown");
+    check(!attempt_shutdown(engine, request.get(), 0), "shutdown completed while a process was still confined");
+    check(cfg.paused.load(), "a failed shutdown did not leave enforcement paused");
+    check(engine.set_paused(false) && !cfg.paused.load(), "a failed Exit left the guard stuck paused");
+    engine.step(samples, samples, 1.0);
+    check(engine.total_affinity_isolated() == 1, "the guard did not work again after a failed Exit");
+
+    // The refusal goes away a moment later (the process was only busy exiting): the same
+    // attempt waits for it and completes.
+    check(SetEvent(request.get()), "request shutdown again");
+    std::thread cooperate([&] {
+        Sleep(300);
+        engine.refuse_affinity_restore_for_test(workload.pid, false);
+    });
+    const bool completed = attempt_shutdown(engine, request.get(), 3000);
+    cooperate.join();
+    g_stop.store(false); // shared with the tests that follow
+    check(completed, "shutdown gave up on a process that only needed a moment");
+    check(read_mask(workload.handle()) == masks.baseline(), "shutdown left the workload confined");
+}
+
 void test_compiler_throttle() {
     auto cfg = test_config();
     cfg.throttleCompilers = true;
@@ -815,6 +897,8 @@ int main(int argc, char** argv) {
         test_shutdown_step(masks);
         test_affinity(masks);
         test_inherited_affinity(masks);
+        test_refused_affinity_restore(masks);
+        test_failed_shutdown(masks);
         test_crash_journal(masks);
         test_handoff(masks, L"cooperative", MaintenanceAccess::Ready);
         test_handoff(masks, L"legacy", MaintenanceAccess::NoShutdownChannel);

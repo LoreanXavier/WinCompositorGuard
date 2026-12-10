@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: WinCompositorGuard version
-      placeholder: v1.1.6
+      placeholder: v1.1.7
     validations:
       required: true
   - type: input

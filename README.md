@@ -208,7 +208,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-**Status:** releases up to and including v1.1.6 are not code-signed, so Windows SmartScreen and some antivirus products warn about them or quarantine them. Signed binaries start with the first release published after the production certificate is issued. Until then, verify a download with `SHA256SUMS.txt` and the build provenance attestation described under [Updates](#updates), or build from source.
+**Status:** releases up to and including v1.1.7 are not code-signed, so Windows SmartScreen and some antivirus products warn about them or quarantine them. Signed binaries start with the first release published after the production certificate is issued. Until then, verify a download with `SHA256SUMS.txt` and the build provenance attestation described under [Updates](#updates), or build from source.
 
 - **Scope:** Only release binaries built directly from this repository's source code via GitHub Actions (`.github/workflows/release.yml`) are signed. No local builds and no third-party binaries are signed.
 - **Roles:** Committers, Reviewers, and SignPath Approvers: [@LoreanXavier](https://github.com/LoreanXavier).

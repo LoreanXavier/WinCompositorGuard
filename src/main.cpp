@@ -51,7 +51,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.1.6
+// WinCompositorGuard v1.1.7
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -65,8 +65,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.6";
-inline constexpr const char*    APP_VERSION_A    = "1.1.6";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.7";
+inline constexpr const char*    APP_VERSION_A    = "1.1.7";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -1895,6 +1895,11 @@ public:
 #ifdef WCG_AFFINITY_LIFECYCLE_TEST
     // The test supplies candidates from disposable children and verifies the test executable's image.
     void use_dwm_test_snapshot(const ProcessSamples& samples) { testDwmSamples_ = &samples; }
+    // Models a process that Windows will not let the guard widen again.
+    void refuse_affinity_restore_for_test(uint32_t pid, bool refuse) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (refuse) testRestoreRefusedPids_.insert(pid); else testRestoreRefusedPids_.erase(pid);
+    }
 #endif
 
     // Enables the crash journal. Leave unset to keep ownership in memory only.
@@ -1957,6 +1962,13 @@ public:
                 return a->creationTime < b->creationTime;
             });
             for (const ProcSample* child : fresh) adopt_inherited_state(*child, cur);
+        }
+
+        // A pause that could not give every process its cores back keeps trying until it can.
+        if (!cfg_.monitorOnly && cfg_.paused.load() && !affinityApplied_.empty()) {
+            const size_t held = affinityApplied_.size();
+            restore_owned_affinities_unlocked();
+            if (affinityApplied_.size() != held) journalDirty_ = true;
         }
 
         // Auto-pause core isolation while any configured all-core workload (e.g. blender.exe) is running
@@ -2296,11 +2308,15 @@ public:
         dwmDegraded_.reset();
         const bool allRestored = restore_all_owned_unlocked();
         observeDwmAfterMs_ = qpc_now_ms();
-        if (!allRestored) {
+        // A process that refuses to take its cores back keeps a pause (and the shutdown built on
+        // it) incomplete. It must never stand in the way of resuming: whatever could not be
+        // restored is still confined and still owned, which is exactly the state resume wants.
+        if (!allRestored && paused) {
             userPaused_ = true;
             autoPaused_ = false;
             autoPauseProcName_.clear();
-            log("Could not restore every owned affinity mask. Enforcement remains paused.");
+            log("Could not restore every owned affinity mask" + restoreFailure_ +
+                ". Enforcement stays paused and the restore is retried every second.");
             return false;
         }
         if (!paused && shutdown_pending()) return false;
@@ -2498,7 +2514,7 @@ private:
                         oss << "Core Lane [INHERITED]: " << wide_to_utf8(child.name) << " (PID " << child.pid
                             << ") mask=0x" << std::hex << procMask << " from parent PID " << std::dec << child.parentPid;
                         affinityApplied_.emplace(child.pid, OwnedAffinity{
-                            std::move(process), original, procMask, child.creationTime});
+                            std::move(process), original, procMask, child.creationTime, /*adopted=*/true});
                         journalDirty_ = true;
                         log(oss.str());
                     }
@@ -2566,17 +2582,38 @@ private:
 
     bool restore_owned_affinities_unlocked() {
         retiredAffinity_.clear();
+        restoreFailure_.clear();
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
             const auto& owned = it->second;
             HANDLE process = owned.process.get();
             DWORD_PTR current = 0, system = 0;
-            const bool restoredOrChanged = GetProcessAffinityMask(process, &current, &system) &&
-                (current != owned.applied ||
-                 ((owned.original & system) == owned.original &&
-                  SetProcessAffinityMask(process, owned.original)));
+            bool restoredOrChanged = false;
+            DWORD error = ERROR_ACCESS_DENIED;
+#ifdef WCG_AFFINITY_LIFECYCLE_TEST
+            const bool refused = testRestoreRefusedPids_.count(it->first) > 0;
+#else
+            const bool refused = false;
+#endif
+            if (!refused) {
+                restoredOrChanged = GetProcessAffinityMask(process, &current, &system) &&
+                    (current != owned.applied ||
+                     ((owned.original & system) == owned.original &&
+                      SetProcessAffinityMask(process, owned.original)));
+                if (!restoredOrChanged) error = GetLastError();
+            }
             if (restoredOrChanged || WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
                 it = affinityApplied_.erase(it);
+            } else if (owned.adopted) {
+                // The guard never changed this process: it started with its parent's mask. If
+                // Windows will not let us widen it, there is nothing of ours left to undo, and
+                // holding on to it would keep Pause and Exit from ever completing.
+                log("Core Lane: PID " + std::to_string(it->first) + " kept the mask it inherited "
+                    "(Windows refused the change, error " + std::to_string(error) + ").");
+                it = affinityApplied_.erase(it);
             } else {
+                if (restoreFailure_.empty()) {
+                    restoreFailure_ = " (PID " + std::to_string(it->first) + ", error " + std::to_string(error) + ")";
+                }
                 ++it;
             }
         }
@@ -2799,6 +2836,7 @@ private:
     HANDLE shutdownRequest_ = nullptr;
 #ifdef WCG_AFFINITY_LIFECYCLE_TEST
     const ProcessSamples* testDwmSamples_ = nullptr;
+    std::unordered_set<uint32_t> testRestoreRefusedPids_;
 #endif
     PFN_D3DKMTSetProcessSchedulingPriorityClass fnSetGpuPrio_ = nullptr;
     PFN_D3DKMTGetProcessSchedulingPriorityClass fnGetGpuPrio_ = nullptr;
@@ -2811,6 +2849,7 @@ private:
         DWORD_PTR original;
         DWORD_PTR applied;
         uint64_t creationTime;
+        bool adopted = false; // inherited from a confined parent, never set by the guard itself
     };
     struct RetiredAffinity {
         uint64_t creationTime;
@@ -2840,6 +2879,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> powerThrottleDisabledPids_; // pid -> creation time
     std::wstring journalPath_;
     bool journalDirty_ = false;
+    std::string restoreFailure_; // first process the last restore pass could not give its cores back
     HealBackoff healBackoff_;
     std::unordered_set<uint32_t> accessDeniedPids_;
     std::unordered_set<uint32_t> accessDeniedTids_;
@@ -4365,6 +4405,27 @@ static DWORD run_setup(OneShot command) {
 // Entry Point (Windows GUI Subsystem: zero console flash!)
 // ---------------------------------------------------------------------------
 
+// One shutdown attempt (tray Exit, setup handoff, sign-out). Returns true once everything the
+// daemon changed has been given back and the process may exit.
+static bool attempt_shutdown(StabilityEngine& engine, HANDLE request, DWORD retryBudgetMs = 3000) {
+    // Consume this request before attempting restoration so a later
+    // maintenance request can still wake us if restoration fails.
+    g_stop.store(true);
+    ResetEvent(request);
+    // A process that is in the middle of exiting refuses the change for a moment and is gone
+    // right after, so a refusal gets a few more tries before it counts.
+    for (DWORD waited = 0;; waited += 200) {
+        if (engine.set_paused(true)) return true;
+        if (waited >= retryBudgetMs) break;
+        Sleep(200);
+    }
+    // Restoration failed, so this instance keeps running, paused. Drop the stop flag again:
+    // left set, it makes every later Resume fail and stops the worker from retrying, which
+    // leaves the guard switched off until the next sign-in. A new request starts over from here.
+    g_stop.store(false);
+    return false;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -4631,9 +4692,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         }
         // Consume this request before attempting restoration so a later
         // maintenance request can still wake us if restoration fails.
-        g_stop.store(true);
-        ResetEvent(request);
-        if (engine.set_paused(true)) break;
+        if (attempt_shutdown(engine, request)) break;
     }
     SetEvent(stopWorker.get());
 
