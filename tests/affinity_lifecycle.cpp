@@ -432,6 +432,20 @@ void test_compiler_throttle() {
     StabilityEngine engine(cfg, CpuTopology{}, true, shutdown.get());
 
     Child buildTool(L"idle");
+    // The test may itself run below Normal (some CI runners do); children then start there too.
+    const DWORD baseline = GetPriorityClass(buildTool.handle());
+    if (baseline == IDLE_PRIORITY_CLASS) {
+        std::cerr << "Skipping the compiler throttle check: the test itself runs at Idle.\n";
+        return;
+    }
+    const DWORD inherited = baseline == BELOW_NORMAL_PRIORITY_CLASS ? baseline : NORMAL_PRIORITY_CLASS;
+    const auto expect_class = [](const Child& child, DWORD expected, const char* message) {
+        const DWORD actual = GetPriorityClass(child.handle());
+        if (actual != expected) {
+            std::cerr << "priority class 0x" << std::hex << actual << ", expected 0x" << expected << std::dec << '\n';
+        }
+        check(actual == expected, message);
+    };
     auto toolSample = sample_for(buildTool.pid);
     toolSample.lowerName = L"cargo.exe";
     const Samples before{{buildTool.pid, std::move(toolSample)}};
@@ -446,13 +460,11 @@ void test_compiler_throttle() {
     Samples after = before;
     after.emplace(program.pid, std::move(programSample));
     engine.step(before, after, 1.0);
-    check(GetPriorityClass(program.handle()) == NORMAL_PRIORITY_CLASS,
-          "a program started by a throttled build tool stayed at Idle");
+    expect_class(program, inherited, "a program started by a throttled build tool stayed at Idle");
     check(GetPriorityClass(buildTool.handle()) == IDLE_PRIORITY_CLASS, "the build tool itself lost its throttle");
 
     check(engine.set_paused(true), "pause with a throttled build tool");
-    check(GetPriorityClass(buildTool.handle()) == NORMAL_PRIORITY_CLASS,
-          "pause did not give the build tool its priority class back");
+    expect_class(buildTool, baseline, "pause did not give the build tool its priority class back");
 }
 
 void test_runaway_thread() {

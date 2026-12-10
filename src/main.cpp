@@ -2514,9 +2514,13 @@ private:
             !accessDeniedPids_.count(child.pid)) {
             UniqueHandle process(open_proc_cached(child.pid, PROCESS_SET_INFORMATION |
                                                   PROCESS_QUERY_LIMITED_INFORMATION), CloseHandle);
+            // What the child would have started with: Windows hands down only the Idle and Below
+            // Normal classes, every other parent yields a Normal child.
+            const DWORD inherited = throttled->second.originalClass == BELOW_NORMAL_PRIORITY_CLASS
+                ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
             if (process && process_created_at(process.get(), child.creationTime) &&
                 GetPriorityClass(process.get()) == IDLE_PRIORITY_CLASS &&
-                SetPriorityClass(process.get(), throttled->second.originalClass)) {
+                SetPriorityClass(process.get(), inherited)) {
                 reset_power_throttling(process.get());
                 log("GOVERNOR: " + wide_to_utf8(child.name) + " (PID " + std::to_string(child.pid) +
                     ") inherited Idle from a throttled build tool -> restored its priority class");
