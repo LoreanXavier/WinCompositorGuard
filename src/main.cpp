@@ -20,6 +20,9 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shldisp.h>
+#include <shlguid.h>
+#include <exdisp.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -48,7 +51,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// WinCompositorGuard v1.1.5
+// WinCompositorGuard v1.1.6
 // Standalone, zero-dependency Windows 10/11 compositor & input stability daemon.
 //   - Single executable: System Tray UI + headless daemon + CLI inspector + installer
 //   - Dynamic hybrid/homogeneous & Dual-CCD X3D CPU topology detection (Intel P/E + AMD Ryzen)
@@ -62,8 +65,8 @@
 // ---------------------------------------------------------------------------
 
 inline constexpr const wchar_t* APP_NAME         = L"WinCompositorGuard";
-inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.5";
-inline constexpr const char*    APP_VERSION_A    = "1.1.5";
+inline constexpr const wchar_t* APP_VERSION_W    = L"1.1.6";
+inline constexpr const char*    APP_VERSION_A    = "1.1.6";
 inline constexpr const wchar_t* TASK_NAME        = L"WinCompositorGuard";
 inline constexpr const wchar_t* MUTEX_NAME       = L"Global\\WinCompositorGuard_SingleInstance_v1";
 
@@ -107,6 +110,7 @@ enum D3DKMT_SCHEDULINGPRIORITYCLASS : int {
 };
 
 using PFN_D3DKMTSetProcessSchedulingPriorityClass = LONG(WINAPI*)(HANDLE, D3DKMT_SCHEDULINGPRIORITYCLASS);
+using PFN_D3DKMTGetProcessSchedulingPriorityClass = LONG(WINAPI*)(HANDLE, D3DKMT_SCHEDULINGPRIORITYCLASS*);
 using PFN_NtQuerySystemInformation                = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
 using PFN_SetProcessInformation                   = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
 
@@ -236,14 +240,24 @@ static std::wstring get_appdata_dir() {
     return L".";
 }
 
-static std::wstring get_install_dir() {
+// Paths only; nothing is created.
+static std::wstring install_dir_path() {
     wchar_t path[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, path))) {
-        std::wstring dir = std::wstring(path) + L"\\WinCompositorGuard";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        return dir;
-    }
-    return get_appdata_dir();
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, path))) return {};
+    return std::wstring(path) + L"\\WinCompositorGuard";
+}
+
+static std::wstring appdata_dir_path() {
+    wchar_t path[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, path))) return {};
+    return std::wstring(path) + L"\\WinCompositorGuard";
+}
+
+static std::wstring get_install_dir() {
+    std::wstring dir = install_dir_path();
+    if (dir.empty()) return get_appdata_dir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
 }
 
 static bool enable_privilege(const wchar_t* privName) {
@@ -362,22 +376,40 @@ static CpuTopology build_cpu_topology(
     }
 
     std::vector<DWORD_PTR> perfMasks;
-    std::vector<DWORD_PTR> bestEffMasks; // Highest non-P tier (avoids weak SoC LP-E cores on 3-tier Core Ultra)
-    BYTE bestEffClass = 0;
-    bool hasEff = false;
+    std::vector<DWORD_PTR> bestEffMasks;
+
+    // Windows can report Compute E-cores and SoC LP-E cores with the same EfficiencyClass
+    // (Meteor Lake: both 0). Only the Compute E-cores sit behind the L3, so prefer cores that
+    // belong to an L3 domain. Chips whose efficiency cores have no L3 at all (Lunar Lake)
+    // fall back to every non-P core.
+    DWORD_PTR l3Covered = 0;
+    for (const auto& d : l3Domains) {
+        if (d.sizeBytes > 0) l3Covered |= d.mask;
+    }
+    bool anyEffBehindL3 = false;
     for (const auto& c : cores) {
         if (topo.isHybrid && c.effClass < maxEff) {
             topo.effCores++;
-            if (!hasEff || c.effClass > bestEffClass) {
-                bestEffClass = c.effClass;
-                hasEff = true;
-            }
+            if ((c.mask & l3Covered) != 0) anyEffBehindL3 = true;
+        }
+    }
+    const auto eligibleEff = [&](const RawCoreEntry& c) {
+        return topo.isHybrid && c.effClass < maxEff &&
+            (!anyEffBehindL3 || (c.mask & l3Covered) != 0);
+    };
+    // Within the eligible cores keep the highest non-P tier, for systems that do report three classes.
+    BYTE bestEffClass = 0;
+    bool hasEff = false;
+    for (const auto& c : cores) {
+        if (eligibleEff(c) && (!hasEff || c.effClass > bestEffClass)) {
+            bestEffClass = c.effClass;
+            hasEff = true;
         }
     }
     for (const auto& c : cores) {
         if (!topo.isHybrid || c.effClass == maxEff) {
             perfMasks.push_back(c.mask);
-        } else if (hasEff && c.effClass == bestEffClass) {
+        } else if (hasEff && eligibleEff(c) && c.effClass == bestEffClass) {
             bestEffMasks.push_back(c.mask);
         }
     }
@@ -462,74 +494,90 @@ static CpuTopology build_cpu_topology(
     return topo;
 }
 
-static CpuTopology detect_cpu_topology(bool preferECore) {
-    bool multiGroup = (GetActiveProcessorGroupCount() > 1);
+struct RawTopology {
+    std::vector<RawCoreEntry> group0Cores;
+    std::vector<RawL3Domain> l3Domains;
+    bool multiGroup = false;
+    bool valid = false;
+    int totalPhysical = 0;
+    int totalLogical = 0;
+};
+
+// Reads the processor core and L3 cache layout exactly as Windows reports it.
+static RawTopology query_raw_topology() {
+    RawTopology raw{};
+    raw.multiGroup = (GetActiveProcessorGroupCount() > 1);
 
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     std::vector<uint8_t> buf(len);
-    if (len > 0 && GetLogicalProcessorInformationEx(
+    if (len == 0 || !GetLogicalProcessorInformationEx(
             RelationProcessorCore,
             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
             &len)) {
-        std::vector<RawCoreEntry> group0Cores;
-        int totalPhys = 0;
-        int totalLog = 0;
+        return raw;
+    }
+    raw.valid = true;
 
-        size_t off = 0;
-        while (off < len) {
-            auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-            if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
-                totalPhys++;
-                for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
-                    DWORD_PTR m = info->Processor.GroupMask[g].Mask;
-                    for (int b = 0; b < 64; ++b) {
-                        if ((m >> b) & 1ULL) totalLog++;
-                    }
-                    if (info->Processor.GroupMask[g].Group == 0 && m != 0) {
-                        group0Cores.push_back({m, info->Processor.EfficiencyClass});
-                    }
+    size_t off = 0;
+    while (off < len) {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
+            raw.totalPhysical++;
+            for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+                DWORD_PTR m = info->Processor.GroupMask[g].Mask;
+                for (int b = 0; b < 64; ++b) {
+                    if ((m >> b) & 1ULL) raw.totalLogical++;
+                }
+                if (info->Processor.GroupMask[g].Group == 0 && m != 0) {
+                    raw.group0Cores.push_back({m, info->Processor.EfficiencyClass});
                 }
             }
-            off += info->Size;
         }
+        off += info->Size;
+    }
 
-        // Query L3 cache domains via RelationCache (detects Dual-CCD X3D 32MB vs 96MB L3)
-        std::vector<RawL3Domain> l3Domains;
-        DWORD cacheLen = 0;
-        GetLogicalProcessorInformationEx(RelationCache, nullptr, &cacheLen);
-        std::vector<uint8_t> cacheBuf(cacheLen);
-        if (cacheLen > 0 && GetLogicalProcessorInformationEx(
-                RelationCache,
-                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.data()),
-                &cacheLen)) {
-            size_t coff = 0;
-            while (coff < cacheLen) {
-                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.data() + coff);
-                if (info->Relationship == RelationCache && info->Cache.Level == 3 && info->Cache.CacheSize > 0) {
-                    const GROUP_AFFINITY* masks = &info->Cache.GroupMask;
-                    WORD gCount = (info->Cache.GroupCount > 0) ? info->Cache.GroupCount : 1;
-                    for (WORD g = 0; g < gCount; ++g) {
-                        if (masks[g].Group == 0 && masks[g].Mask != 0) {
-                            bool exists = false;
-                            for (const auto& d : l3Domains) {
-                                if (d.mask == masks[g].Mask) { exists = true; break; }
-                            }
-                            if (!exists) {
-                                l3Domains.push_back({masks[g].Mask, info->Cache.CacheSize});
-                            }
+    // Query L3 cache domains via RelationCache (detects Dual-CCD X3D 32MB vs 96MB L3)
+    DWORD cacheLen = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &cacheLen);
+    std::vector<uint8_t> cacheBuf(cacheLen);
+    if (cacheLen > 0 && GetLogicalProcessorInformationEx(
+            RelationCache,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.data()),
+            &cacheLen)) {
+        size_t coff = 0;
+        while (coff < cacheLen) {
+            auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(cacheBuf.data() + coff);
+            if (info->Relationship == RelationCache && info->Cache.Level == 3 && info->Cache.CacheSize > 0) {
+                const GROUP_AFFINITY* masks = &info->Cache.GroupMask;
+                WORD gCount = (info->Cache.GroupCount > 0) ? info->Cache.GroupCount : 1;
+                for (WORD g = 0; g < gCount; ++g) {
+                    if (masks[g].Group == 0 && masks[g].Mask != 0) {
+                        bool exists = false;
+                        for (const auto& d : raw.l3Domains) {
+                            if (d.mask == masks[g].Mask) { exists = true; break; }
+                        }
+                        if (!exists) {
+                            raw.l3Domains.push_back({masks[g].Mask, info->Cache.CacheSize});
                         }
                     }
                 }
-                coff += info->Size;
             }
+            coff += info->Size;
         }
+    }
+    return raw;
+}
 
-        return build_cpu_topology(group0Cores, l3Domains, preferECore, multiGroup, totalPhys, totalLog);
+static CpuTopology detect_cpu_topology(bool preferECore) {
+    const RawTopology raw = query_raw_topology();
+    if (raw.valid) {
+        return build_cpu_topology(raw.group0Cores, raw.l3Domains, preferECore, raw.multiGroup,
+                                  raw.totalPhysical, raw.totalLogical);
     }
 
     CpuTopology topo{};
-    topo.multiGroup = multiGroup;
+    topo.multiGroup = raw.multiGroup;
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     topo.logicalProcessors = (int)si.dwNumberOfProcessors;
@@ -539,6 +587,42 @@ static CpuTopology detect_cpu_topology(bool preferECore) {
     topo.interactiveLaneMask = topo.fullMask;
     topo.workloadLaneMask = topo.fullMask;
     return topo;
+}
+
+// Prints the raw layout and the lanes chosen from it (--dump-topology). The output holds no
+// personal data, so it can be pasted into a bug report and turned into a regression test.
+static void print_topology_dump(std::ostream& out) {
+    const RawTopology raw = query_raw_topology();
+    out << "WinCompositorGuard v" << APP_VERSION_A << " topology dump\n";
+    out << "processor groups: " << GetActiveProcessorGroupCount()
+        << "  physical cores: " << raw.totalPhysical
+        << "  logical processors: " << raw.totalLogical << "\n";
+    if (!raw.valid) {
+        out << "GetLogicalProcessorInformationEx failed, error " << GetLastError() << "\n";
+        return;
+    }
+    out << std::hex;
+    out << "cores (group 0), as {mask, EfficiencyClass}:\n";
+    for (const auto& c : raw.group0Cores) {
+        out << "  {0x" << c.mask << ", " << std::dec << static_cast<int>(c.effClass) << std::hex << "},\n";
+    }
+    out << "L3 domains (group 0), as {mask, bytes}:\n";
+    if (raw.l3Domains.empty()) out << "  (none reported)\n";
+    for (const auto& d : raw.l3Domains) {
+        out << "  {0x" << d.mask << ", " << std::dec << d.sizeBytes << std::hex << "},\n";
+    }
+    for (bool preferE : {false, true}) {
+        const CpuTopology topo = build_cpu_topology(raw.group0Cores, raw.l3Domains, preferE, raw.multiGroup,
+                                                    raw.totalPhysical, raw.totalLogical);
+        out << "prefer_e_core = " << (preferE ? 1 : 0)
+            << "  ->  DWM lane 0x" << topo.interactiveLaneMask
+            << "  workload lane 0x" << topo.workloadLaneMask
+            << "  (hybrid=" << (topo.isHybrid ? 1 : 0)
+            << " e-core=" << (topo.usingECore ? 1 : 0)
+            << " x3d-asym=" << (topo.isAsymmetricX3d ? 1 : 0)
+            << " l3-domains=" << std::dec << topo.ccdCount << std::hex << ")\n";
+    }
+    out << std::dec;
 }
 
 // ---------------------------------------------------------------------------
@@ -619,6 +703,13 @@ struct GuardConfig {
 
     // Processes that automatically pause core isolation while running (e.g. blender.exe, cinebench.exe)
     std::unordered_set<std::wstring> autoPauseProcs;
+
+    // Also demote threads at priority 16+. Off by default: that range is the realtime class and
+    // MMCSS-managed audio/video threads (Pro Audio runs at 23-26), not a stuck TimeCritical thread.
+    bool runawayIncludeRealtime = false;
+
+    // Opt-in registry write: MMCSS SystemResponsiveness 0 -> 10 (the only persistent system change).
+    bool fixMmcssResponsiveness = false;
 };
 
 static std::wstring get_config_path() {
@@ -659,12 +750,16 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "auto_heal_countdown_seconds = 10\n"
       << "dwm_heal_seconds = 12\n"
       << "neutralize_runaway_prio15 = 1\n"
+      << "# 1 = also demote priority 16+ threads (realtime class, MMCSS audio/video). Leave 0 unless you know you need it.\n"
+      << "runaway_include_realtime = 0\n"
       << "enforce_gpu_priorities = 1\n"
       << "protect_shell_and_hooks = 1\n"
       << "throttle_compilers = 1\n"
       << "auto_isolate_cpu_pct = 12\n"
       << "auto_isolate_private_mb = 512\n"
-      << "runaway_thread_cpu_pct = 65\n\n"
+      << "runaway_thread_cpu_pct = 65\n"
+      << "# 1 = set MMCSS SystemResponsiveness to 10 when it is 0 (persistent registry write, not undone on uninstall)\n"
+      << "fix_mmcss_responsiveness = 0\n\n"
       << "# Comma-separated process names to never modify (e.g. obs64.exe,ableton.exe)\n"
       << "excluded_processes =\n"
       << "# Automatically pause core isolation while any of these run (e.g. blender.exe,cinebench.exe)\n"
@@ -677,7 +772,10 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "hook_protected_processes =\n";
 }
 
-static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = {}) {
+// Reads config.ini into cfg. A value that cannot be used keeps its previous setting and is
+// reported through `warnings`, so a typo never silently turns into an extreme threshold.
+static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = {},
+                             std::vector<std::string>* warnings = nullptr) {
     std::wstring path = customPath.empty() ? get_config_path() : customPath;
     write_default_config_if_missing(path);
     std::ifstream f{std::filesystem::path(path)};
@@ -685,84 +783,118 @@ static void load_config_file(GuardConfig& cfg, const std::wstring& customPath = 
     std::string line;
     while (std::getline(f, line)) {
         std::wstring wl = trim_w(utf8_to_wide(line));
+        if (!wl.empty() && wl[0] == 0xFEFF) wl = trim_w(wl.substr(1)); // UTF-8 BOM from some editors
         if (wl.empty() || wl[0] == L'#' || wl[0] == L';') continue;
         size_t eq = wl.find(L'=');
         if (eq == std::wstring::npos) continue;
         std::wstring key = to_lower(trim_w(wl.substr(0, eq)));
         std::wstring val = trim_w(wl.substr(eq + 1));
-        auto asBool = [&]() { return val == L"1" || to_lower(val) == L"true"; };
-        try {
-            if (key == L"isolate_interactive_core") cfg.isolateInteractiveCore = asBool();
-            else if (key == L"prefer_e_core") cfg.preferECore = asBool();
-            else if (key == L"dwm_core_mask") {
-                std::wstring lv = to_lower(val);
-                if (lv.empty() || lv == L"auto" || lv == L"0") {
-                    cfg.customDwmCoreMask = 0;
+
+        const auto warn = [&](const std::string& why) {
+            if (warnings) {
+                warnings->push_back("config.ini: ignored '" + wide_to_utf8(key) + " = " +
+                                    wide_to_utf8(val) + "' (" + why + ")");
+            }
+        };
+        const auto setBool = [&](bool& dst) {
+            const std::wstring lv = to_lower(val);
+            if (lv == L"1" || lv == L"true" || lv == L"yes" || lv == L"on") dst = true;
+            else if (lv == L"0" || lv == L"false" || lv == L"no" || lv == L"off") dst = false;
+            else warn("expected 0 or 1");
+        };
+        const auto setNumber = [&](double& dst, double lo, double hi) {
+            double parsed = 0.0;
+            size_t used = 0;
+            bool ok = false;
+            try {
+                parsed = std::stod(val, &used);
+                ok = (used == val.size()) && std::isfinite(parsed) && parsed >= lo && parsed <= hi;
+            } catch (...) {
+                ok = false;
+            }
+            if (ok) {
+                dst = parsed;
+            } else {
+                std::ostringstream range;
+                range << "expected a number from " << lo << " to " << hi;
+                warn(range.str());
+            }
+        };
+
+        if (key == L"isolate_interactive_core") setBool(cfg.isolateInteractiveCore);
+        else if (key == L"prefer_e_core") setBool(cfg.preferECore);
+        else if (key == L"dwm_core_mask") {
+            std::wstring lv = to_lower(val);
+            if (lv.empty() || lv == L"auto" || lv == L"0") {
+                cfg.customDwmCoreMask = 0;
+            } else {
+                unsigned long long mask = 0;
+                size_t parsed = 0;
+                try {
+                    mask = std::stoull(val, &parsed, 0);
+                } catch (...) {
+                    parsed = 0;
+                }
+                if (parsed == val.size() && mask != 0) {
+                    cfg.customDwmCoreMask = static_cast<DWORD_PTR>(mask);
                 } else {
-                    size_t parsed = 0;
-                    unsigned long long mask = std::stoull(val, &parsed, 0);
-                    if (parsed == val.size() && mask != 0) {
-                        cfg.customDwmCoreMask = static_cast<DWORD_PTR>(mask);
-                    }
+                    warn("expected 'auto' or a CPU mask such as 0xC000");
                 }
             }
-            else if (key == L"auto_heal_dwm") cfg.autoHealDwm = asBool();
-            else if (key == L"auto_heal_mode") {
-                std::wstring lv = to_lower(val);
-                if (lv == L"countdown") cfg.autoHealMode = AutoHealMode::Countdown;
-                else if (lv == L"notify") cfg.autoHealMode = AutoHealMode::Notify;
-                else if (lv == L"immediate" || lv == L"silent") cfg.autoHealMode = AutoHealMode::Immediate;
-                else if (lv == L"off" || lv == L"0" || lv == L"false") {
-                    cfg.autoHealMode = AutoHealMode::Off;
-                    cfg.autoHealDwm = false;
-                }
+        }
+        else if (key == L"auto_heal_dwm") setBool(cfg.autoHealDwm);
+        else if (key == L"auto_heal_mode") {
+            std::wstring lv = to_lower(val);
+            if (lv == L"countdown") cfg.autoHealMode = AutoHealMode::Countdown;
+            else if (lv == L"notify") cfg.autoHealMode = AutoHealMode::Notify;
+            else if (lv == L"immediate" || lv == L"silent") cfg.autoHealMode = AutoHealMode::Immediate;
+            else if (lv == L"off" || lv == L"0" || lv == L"false") {
+                cfg.autoHealMode = AutoHealMode::Off;
+                cfg.autoHealDwm = false;
             }
-            else if (key == L"auto_heal_countdown_seconds") {
-                size_t parsed = 0;
-                int secs = std::stoi(val, &parsed);
-                if (parsed == val.size()) {
-                    cfg.autoHealCountdownSec = std::clamp(secs, 3, 60);
-                }
-            }
-            else if (key == L"dwm_heal_seconds") {
-                size_t parsed = 0;
-                double seconds = std::stod(val, &parsed);
-                if (parsed == val.size() && std::isfinite(seconds) && seconds > 0) {
-                    cfg.dwmHealSeconds = seconds;
-                }
-            }
-            else if (key == L"neutralize_runaway_prio15") cfg.neutralizeRunawayPrio15 = asBool();
-            else if (key == L"enforce_gpu_priorities") cfg.enforceGpuPriorities = asBool();
-            else if (key == L"protect_shell_and_hooks") cfg.protectShellAndHooks = asBool();
-            else if (key == L"throttle_compilers") cfg.throttleCompilers = asBool();
-            else if (key == L"auto_isolate_cpu_pct") cfg.autoIsolateCpuPct = std::stod(val);
-            else if (key == L"auto_isolate_private_mb") cfg.autoIsolatePrivMb = std::stod(val);
-            else if (key == L"runaway_thread_cpu_pct") cfg.runawayThreadCpuPct = std::stod(val);
-            else if (key == L"excluded_processes") {
-                cfg.excludedProcs.clear();
-                parse_csv_into(val, cfg.excludedProcs);
-            }
-            else if (key == L"auto_pause_processes") {
-                cfg.autoPauseProcs.clear();
-                parse_csv_into(val, cfg.autoPauseProcs);
-            }
-            else if (key == L"compiler_processes") {
-                cfg.compilerThrottleProcs.clear();
-                parse_csv_into(val, cfg.compilerThrottleProcs);
-            }
-            else if (key == L"low_gpu_processes") {
-                cfg.lowGpuPrioProcs.clear();
-                parse_csv_into(val, cfg.lowGpuPrioProcs);
-            }
-            else if (key == L"hook_protected_processes") {
-                cfg.hookProtectedProcs.clear();
-                ensure_core_shell_hook_protection(cfg.hookProtectedProcs);
-                parse_csv_into(val, cfg.hookProtectedProcs);
-            }
-            // Legacy additive keys kept for backwards compatibility with v1.0.x config.ini
-            else if (key == L"extra_low_gpu_processes") parse_csv_into(val, cfg.lowGpuPrioProcs);
-            else if (key == L"extra_hook_protected") parse_csv_into(val, cfg.hookProtectedProcs);
-        } catch (...) {}
+            else warn("expected countdown, notify, immediate or off");
+        }
+        else if (key == L"auto_heal_countdown_seconds") {
+            double secs = cfg.autoHealCountdownSec;
+            setNumber(secs, 3.0, 60.0);
+            cfg.autoHealCountdownSec = static_cast<int>(secs);
+        }
+        else if (key == L"dwm_heal_seconds") setNumber(cfg.dwmHealSeconds, 3.0, 600.0);
+        else if (key == L"neutralize_runaway_prio15") setBool(cfg.neutralizeRunawayPrio15);
+        else if (key == L"runaway_include_realtime") setBool(cfg.runawayIncludeRealtime);
+        else if (key == L"enforce_gpu_priorities") setBool(cfg.enforceGpuPriorities);
+        else if (key == L"protect_shell_and_hooks") setBool(cfg.protectShellAndHooks);
+        else if (key == L"throttle_compilers") setBool(cfg.throttleCompilers);
+        else if (key == L"fix_mmcss_responsiveness") setBool(cfg.fixMmcssResponsiveness);
+        // One core is 100, so the upper bound covers a process that saturates every core.
+        else if (key == L"auto_isolate_cpu_pct") setNumber(cfg.autoIsolateCpuPct, 1.0, 6400.0);
+        else if (key == L"auto_isolate_private_mb") setNumber(cfg.autoIsolatePrivMb, 64.0, 1048576.0);
+        else if (key == L"runaway_thread_cpu_pct") setNumber(cfg.runawayThreadCpuPct, 20.0, 100.0);
+        else if (key == L"excluded_processes") {
+            cfg.excludedProcs.clear();
+            parse_csv_into(val, cfg.excludedProcs);
+        }
+        else if (key == L"auto_pause_processes") {
+            cfg.autoPauseProcs.clear();
+            parse_csv_into(val, cfg.autoPauseProcs);
+        }
+        else if (key == L"compiler_processes") {
+            cfg.compilerThrottleProcs.clear();
+            parse_csv_into(val, cfg.compilerThrottleProcs);
+        }
+        else if (key == L"low_gpu_processes") {
+            cfg.lowGpuPrioProcs.clear();
+            parse_csv_into(val, cfg.lowGpuPrioProcs);
+        }
+        else if (key == L"hook_protected_processes") {
+            cfg.hookProtectedProcs.clear();
+            ensure_core_shell_hook_protection(cfg.hookProtectedProcs);
+            parse_csv_into(val, cfg.hookProtectedProcs);
+        }
+        // Legacy additive keys kept for backwards compatibility with v1.0.x config.ini
+        else if (key == L"extra_low_gpu_processes") parse_csv_into(val, cfg.lowGpuPrioProcs);
+        else if (key == L"extra_hook_protected") parse_csv_into(val, cfg.hookProtectedProcs);
+        else warn("unknown setting");
     }
 }
 
@@ -885,6 +1017,8 @@ public:
         handle_.reset();
     }
 
+    bool owned() const { return owned_; }
+
 private:
     UniqueHandle handle_;
     bool owned_ = false;
@@ -909,7 +1043,11 @@ public:
     explicit DaemonRegistration(const LifecycleNames& names = {})
         : names_(names), daemon_(names.daemon), request_(nullptr, CloseHandle) {}
 
-    DaemonStart start(bool (*scheduledTaskExists)() = nullptr, DWORD timeoutMs = MAINTENANCE_WAIT_MS) {
+    // `recoverAbandoned` runs while this process holds a lease its predecessor abandoned (it was
+    // killed before it could restore). Returning true means the predecessor's changes were undone
+    // from its journal, so startup may continue instead of asking for a reboot.
+    DaemonStart start(bool (*scheduledTaskExists)() = nullptr, DWORD timeoutMs = MAINTENANCE_WAIT_MS,
+                      bool (*recoverAbandoned)() = nullptr) {
         NamedMutex maintenance(names_.maintenance);
         if (maintenance.acquire(timeoutMs) != WAIT_OBJECT_0) return DaemonStart::Failed;
         // A scheduled or installer-launched start can run after a concurrent uninstall.
@@ -918,7 +1056,11 @@ public:
         if (publication.acquire(PUBLICATION_WAIT_MS) != WAIT_OBJECT_0) return DaemonStart::Failed;
         const DWORD acquired = daemon_.acquire(0);
         if (acquired == WAIT_TIMEOUT) return DaemonStart::AlreadyRunning;
-        if (acquired != WAIT_OBJECT_0) return DaemonStart::Failed;
+        if (acquired == WAIT_ABANDONED) {
+            if (!recoverAbandoned || !recoverAbandoned()) return DaemonStart::Failed;
+        } else if (acquired != WAIT_OBJECT_0) {
+            return DaemonStart::Failed;
+        }
 
         request_.reset(CreateEventW(nullptr, TRUE, FALSE, names_.shutdown));
         // All compatible senders set and close their handle under publication, and
@@ -1318,6 +1460,7 @@ struct ThreadSample {
 
 struct ProcSample {
     uint32_t pid = 0;
+    uint32_t parentPid = 0;
     uint64_t creationTime = 0;
     std::wstring name;
     std::wstring lowerName;
@@ -1371,6 +1514,8 @@ public:
             if (pid != 0 && wanted) {
                 ProcSample ps{};
                 ps.pid = pid;
+                ps.parentPid = static_cast<uint32_t>(
+                    reinterpret_cast<uintptr_t>(spi->InheritedFromUniqueProcessId));
                 ps.creationTime = static_cast<uint64_t>(spi->CreateTime.QuadPart);
                 if (spi->ImageName.Buffer && spi->ImageName.Length > 0) {
                     ps.name.assign(spi->ImageName.Buffer, spi->ImageName.Length / sizeof(wchar_t));
@@ -1557,6 +1702,157 @@ static bool matches_dwm_thread(HANDLE thread, const DwmThread& target) {
         filetime_ticks(created) == target.creationTime;
 }
 
+static bool process_created_at(HANDLE process, uint64_t creationTime) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    return creationTime && GetProcessTimes(process, &created, &exited, &kernel, &user) &&
+        filetime_ticks(created) == creationTime;
+}
+
+static bool thread_created_at(HANDLE thread, uint64_t creationTime) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    return creationTime && GetThreadTimes(thread, &created, &exited, &kernel, &user) &&
+        filetime_ticks(created) == creationTime;
+}
+
+// Hands a process's EcoQoS / timer-resolution decision back to Windows.
+static void reset_power_throttling(HANDLE process) {
+    static const auto setInfo = reinterpret_cast<PFN_SetProcessInformation>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation")));
+    if (!setInfo) return;
+    WCG_PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = 0;
+    pts.StateMask = 0;
+    setInfo(process, ProcessPowerThrottling, &pts, sizeof(pts));
+}
+
+static bool is_restorable_priority_class(DWORD priorityClass) {
+    return priorityClass == NORMAL_PRIORITY_CLASS || priorityClass == BELOW_NORMAL_PRIORITY_CLASS ||
+        priorityClass == ABOVE_NORMAL_PRIORITY_CLASS || priorityClass == HIGH_PRIORITY_CLASS ||
+        priorityClass == REALTIME_PRIORITY_CLASS;
+}
+
+// A restart only helps when DWM itself has leaked or wedged. If the stall returns soon after a
+// heal, the load is real and restarting again would only blink the screen, so every further
+// heal waits twice as long as the one before it.
+class HealBackoff {
+public:
+    static constexpr double RELAPSE_WINDOW_MS = 10.0 * 60.0 * 1000.0;
+    static constexpr int MAX_LEVEL = 5;
+
+    // Returns how long to stop observing after a heal performed at nowMs.
+    double on_heal(double nowMs, double baseCooldownMs) {
+        if (healed_ && nowMs - lastHealMs_ < lastCooldownMs_ + RELAPSE_WINDOW_MS) {
+            level_ = std::min(level_ + 1, MAX_LEVEL);
+        } else {
+            level_ = 0;
+        }
+        healed_ = true;
+        lastHealMs_ = nowMs;
+        lastCooldownMs_ = baseCooldownMs * static_cast<double>(1 << level_);
+        return lastCooldownMs_;
+    }
+
+    int level() const { return level_; }
+
+private:
+    bool healed_ = false;
+    int level_ = 0;
+    double lastHealMs_ = 0.0;
+    double lastCooldownMs_ = 0.0;
+};
+
+// ---------------------------------------------------------------------------
+// Crash journal: everything the daemon currently holds changed, so the next
+// start can put it back if this process is killed before it can restore.
+// ---------------------------------------------------------------------------
+
+inline constexpr const char* JOURNAL_HEADER = "WCG-JOURNAL 1";
+
+static std::wstring get_journal_path() {
+    return get_install_dir() + L"\\owned-state.journal";
+}
+
+// Restores every record whose process or thread is still the same instance and still carries
+// the value the daemon applied, then deletes the file. Returns the number of records restored,
+// or nothing when no journal exists: a running daemon always keeps one, so a missing file means
+// the previous instance either exited cleanly or predates the journal.
+static std::optional<int> recover_owned_state(const std::wstring& journalPath) {
+    if (journalPath.empty()) return std::nullopt;
+    std::ifstream f{std::filesystem::path(journalPath)};
+    if (!f) return std::nullopt;
+
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    const auto setGpu = gdi ? reinterpret_cast<PFN_D3DKMTSetProcessSchedulingPriorityClass>(
+        reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))) : nullptr;
+    const auto getGpu = gdi ? reinterpret_cast<PFN_D3DKMTGetProcessSchedulingPriorityClass>(
+        reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"))) : nullptr;
+
+    int restored = 0;
+    std::string line;
+    if (!std::getline(f, line) || line.rfind(JOURNAL_HEADER, 0) != 0) {
+        f.close();
+        DeleteFileW(journalPath.c_str());
+        return std::nullopt;
+    }
+    while (std::getline(f, line)) {
+        std::istringstream in(line);
+        char kind = 0;
+        uint32_t id = 0;
+        uint64_t created = 0;
+        if (!(in >> kind >> id >> created) || !id || !created) continue;
+
+        if (kind == 'T') {
+            int original = 0;
+            if (!(in >> original) || original < THREAD_PRIORITY_IDLE || original > THREAD_PRIORITY_TIME_CRITICAL) continue;
+            UniqueHandle thread(OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, id), CloseHandle);
+            if (thread && thread_created_at(thread.get(), created) &&
+                GetThreadPriority(thread.get()) == THREAD_PRIORITY_BELOW_NORMAL &&
+                SetThreadPriority(thread.get(), original)) {
+                ++restored;
+            }
+            continue;
+        }
+
+        UniqueHandle process(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, FALSE, id), CloseHandle);
+        if (!process || !process_created_at(process.get(), created)) continue;
+        if (kind == 'A') {
+            uint64_t original = 0, applied = 0;
+            DWORD_PTR current = 0, system = 0;
+            if ((in >> original >> applied) && original &&
+                GetProcessAffinityMask(process.get(), &current, &system) &&
+                current == static_cast<DWORD_PTR>(applied) &&
+                (static_cast<DWORD_PTR>(original) & system) == static_cast<DWORD_PTR>(original) &&
+                SetProcessAffinityMask(process.get(), static_cast<DWORD_PTR>(original))) {
+                ++restored;
+            }
+        } else if (kind == 'G') {
+            int original = 0, applied = 0;
+            D3DKMT_SCHEDULINGPRIORITYCLASS current = D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL;
+            if ((in >> original >> applied) && setGpu && getGpu &&
+                original >= D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE && original <= D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME &&
+                getGpu(process.get(), &current) == 0 && static_cast<int>(current) == applied &&
+                setGpu(process.get(), static_cast<D3DKMT_SCHEDULINGPRIORITYCLASS>(original)) == 0) {
+                ++restored;
+            }
+        } else if (kind == 'C') {
+            DWORD original = 0;
+            if ((in >> original) && is_restorable_priority_class(original) &&
+                GetPriorityClass(process.get()) == IDLE_PRIORITY_CLASS &&
+                SetPriorityClass(process.get(), original)) {
+                reset_power_throttling(process.get());
+                ++restored;
+            }
+        } else if (kind == 'P') {
+            reset_power_throttling(process.get());
+            ++restored;
+        }
+    }
+    f.close();
+    DeleteFileW(journalPath.c_str());
+    return restored;
+}
+
 // ---------------------------------------------------------------------------
 // Core Enforcement Engine
 // ---------------------------------------------------------------------------
@@ -1586,6 +1882,8 @@ public:
         if (gdi) {
             fnSetGpuPrio_ = reinterpret_cast<PFN_D3DKMTSetProcessSchedulingPriorityClass>(
                 reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")));
+            fnGetGpuPrio_ = reinterpret_cast<PFN_D3DKMTGetProcessSchedulingPriorityClass>(
+                reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass")));
         }
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
         if (k32) {
@@ -1598,6 +1896,24 @@ public:
     // The test supplies candidates from disposable children and verifies the test executable's image.
     void use_dwm_test_snapshot(const ProcessSamples& samples) { testDwmSamples_ = &samples; }
 #endif
+
+    // Enables the crash journal. Leave unset to keep ownership in memory only.
+    void set_journal_path(const std::wstring& path) {
+        std::lock_guard<std::mutex> lk(mu_);
+        journalPath_ = path;
+        journalDirty_ = true;
+        write_journal_unlocked();
+    }
+
+    // Clean shutdown: everything has been restored, so there is nothing left to recover.
+    void close_journal() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!journalPath_.empty()) {
+            DeleteFileW(journalPath_.c_str());
+            DeleteFileW((journalPath_ + L".tmp").c_str());
+        }
+        journalPath_.clear();
+    }
 
     TickSummary step(
         const ProcessSamples& prev,
@@ -1627,6 +1943,22 @@ public:
         std::unordered_set<uint32_t> alivePids;
         std::unordered_set<uint32_t> aliveTids;
 
+        // A new process inherits its parent's affinity mask, and an Idle priority class with it.
+        // Take ownership of what our own changes handed down before auto-pause decides what to
+        // restore, so a child of a confined launcher gets its cores back as well.
+        if (!cfg_.monitorOnly && !cfg_.paused.load() &&
+            (!affinityApplied_.empty() || !retiredAffinity_.empty() || !throttledCompilers_.empty())) {
+            std::vector<const ProcSample*> fresh;
+            for (const auto& [pid, p2] : cur) {
+                auto it1 = prev.find(pid);
+                if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) fresh.push_back(&p2);
+            }
+            std::sort(fresh.begin(), fresh.end(), [](const ProcSample* a, const ProcSample* b) {
+                return a->creationTime < b->creationTime;
+            });
+            for (const ProcSample* child : fresh) adopt_inherited_state(*child, cur);
+        }
+
         // Auto-pause core isolation while any configured all-core workload (e.g. blender.exe) is running
         if (!cfg_.monitorOnly && !userPaused_) {
             std::wstring activeAutoPauseApp;
@@ -1639,7 +1971,7 @@ public:
                 }
             }
             if (!activeAutoPauseApp.empty() && !autoPaused_) {
-                if (restore_owned_affinities_unlocked()) {
+                if (restore_all_owned_unlocked()) {
                     autoPaused_ = true;
                     autoPauseProcName_ = activeAutoPauseApp;
                     cfg_.paused.store(true);
@@ -1663,6 +1995,7 @@ public:
 
         for (const auto& [pid, p2] : cur) {
             alivePids.insert(pid);
+            for (const auto& [tid, thread] : p2.threads) aliveTids.insert(tid);
             auto it1 = prev.find(pid);
             if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) continue;
             const auto& p1 = it1->second;
@@ -1680,25 +2013,33 @@ public:
             bool isInteractive = cfg_.interactiveLaneProcs.count(p2.lowerName) > 0;
             bool isImmune = cfg_.runawayImmuneProcs.count(p2.lowerName) > 0;
 
-            // Track runaway Priority >= 15 threads
+            // Track runaway time-critical threads. Priority 15 is a stuck TimeCritical thread in an
+            // ordinary process. 16 and above is the realtime class and MMCSS-managed audio/video
+            // work, which is only touched when the user opts in. The app the user is looking at
+            // is reported but never demoted.
             if (cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
+                const bool isForeground = (pid == fgPid);
                 for (const auto& [tid, t2] : p2.threads) {
-                    aliveTids.insert(tid);
                     auto tit = p1.threads.find(tid);
-                    if (tit == p1.threads.end()) continue;
+                    if (tit == p1.threads.end() || tit->second.creationTime != t2.creationTime) continue;
+                    if (demotedThreads_.count(tid)) continue; // already handled, nothing more to do
                     double tPct = (t2.totalTime100ns - tit->second.totalTime100ns) / (dtSec * 100000.0);
-                    if (t2.priority >= 15 && tPct >= cfg_.runawayThreadCpuPct) {
+                    const bool inRange = t2.priority == 15 || (t2.priority > 15 && cfg_.runawayIncludeRealtime);
+                    if (inRange && tPct >= cfg_.runawayThreadCpuPct) {
                         int streak = ++runawayStreaks_[tid];
                         std::ostringstream oss;
                         oss << wide_to_utf8(p2.name) << " (PID " << pid << ", TID " << tid
                             << ", Prio " << t2.priority << ") @ " << std::fixed << std::setprecision(1) << tPct << "%";
+                        if (isForeground) oss << " [foreground app, left alone]";
                         sum.hotRunaways.push_back(oss.str());
 
-                        if (!cfg_.monitorOnly && !cfg_.paused.load() && streak >= cfg_.runawayTicksBeforeDemote &&
+                        if (!cfg_.monitorOnly && !cfg_.paused.load() && !isForeground &&
+                            streak >= cfg_.runawayTicksBeforeDemote &&
                             !accessDeniedPids_.count(pid) && !accessDeniedTids_.count(tid)) {
-                            if (demote_runaway_thread(tid, p2.name, pid, t2.priority, tPct)) {
+                            if (demote_runaway_thread(tid, t2, p2.name, pid, tPct)) {
                                 totalNeutralized_++;
                             }
+                            runawayStreaks_.erase(tid);
                         }
                     } else {
                         runawayStreaks_.erase(tid);
@@ -1712,14 +2053,17 @@ public:
             // 1. WDDM GPU Priority Shield
             if (cfg_.enforceGpuPriorities && fnSetGpuPrio_) {
                 if (p2.lowerName == L"dwm.exe") {
-                    ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME, p2.name);
+                    ensure_gpu_priority(pid, p2, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME);
                 } else if (cfg_.lowGpuPrioProcs.count(p2.lowerName)) {
                     if (pid != fgPid) {
-                        ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL, p2.name);
+                        ensure_gpu_priority(pid, p2, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL);
                     } else {
+                        // Focused again: hand back the class it had before we lowered it.
                         auto git = gpuPrioApplied_.find(pid);
-                        if (git != gpuPrioApplied_.end() && git->second == (int)D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) {
-                            ensure_gpu_priority(pid, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL, p2.name);
+                        if (git != gpuPrioApplied_.end() &&
+                            git->second.applied == (int)D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) {
+                            ensure_gpu_priority(pid, p2,
+                                static_cast<D3DKMT_SCHEDULINGPRIORITYCLASS>(git->second.original));
                         }
                     }
                 }
@@ -1729,7 +2073,7 @@ public:
             if (cfg_.isolateInteractiveCore && topo_.workloadLaneMask != topo_.fullMask) {
                 if (p2.lowerName == L"dwm.exe") {
                     apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
-                    disable_power_throttling(pid);
+                    disable_power_throttling(pid, p2);
                 } else if (!isInteractive && !isImmune) {
                     bool isHeavy = (procCorePct >= cfg_.autoIsolateCpuPct) ||
                                    (privMb >= cfg_.autoIsolatePrivMb) ||
@@ -1751,7 +2095,7 @@ public:
             // 4. Background Compiler Governor
             if (cfg_.throttleCompilers && cfg_.compilerThrottleProcs.count(p2.lowerName)) {
                 if (p2.basePriority > 4) {
-                    throttle_compiler(pid, p2.name);
+                    throttle_compiler(pid, p2);
                 }
             }
         }
@@ -1765,19 +2109,38 @@ public:
             if (!aliveTids.count(*it)) it = accessDeniedTids_.erase(it);
             else ++it;
         }
-        for (auto it = gpuPrioApplied_.begin(); it != gpuPrioApplied_.end(); ) {
-            if (!alivePids.count(it->first)) it = gpuPrioApplied_.erase(it);
+        // An incomplete scan (empty snapshot) proves nothing about what has exited.
+        const bool scanComplete = !cur.empty();
+        for (auto it = gpuPrioApplied_.begin(); scanComplete && it != gpuPrioApplied_.end(); ) {
+            if (!alivePids.count(it->first)) { it = gpuPrioApplied_.erase(it); journalDirty_ = true; }
+            else ++it;
+        }
+        for (auto it = demotedThreads_.begin(); scanComplete && it != demotedThreads_.end(); ) {
+            if (!aliveTids.count(it->first)) { it = demotedThreads_.erase(it); journalDirty_ = true; }
+            else ++it;
+        }
+        for (auto it = throttledCompilers_.begin(); scanComplete && it != throttledCompilers_.end(); ) {
+            if (!alivePids.count(it->first)) { it = throttledCompilers_.erase(it); journalDirty_ = true; }
+            else ++it;
+        }
+        // A launcher can exit a moment after it starts the real program. Remember its masks for
+        // a few ticks so a child that is first seen after the exit can still be matched.
+        for (auto it = retiredAffinity_.begin(); it != retiredAffinity_.end(); ) {
+            if (--it->second.ticksLeft <= 0) it = retiredAffinity_.erase(it);
             else ++it;
         }
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
             if (WaitForSingleObject(it->second.process.get(), 0) == WAIT_OBJECT_0) {
+                retiredAffinity_[it->first] = RetiredAffinity{
+                    it->second.creationTime, it->second.original, it->second.applied, RETIRED_AFFINITY_TICKS};
                 it = affinityApplied_.erase(it);
+                journalDirty_ = true;
             } else {
                 ++it;
             }
         }
-        for (auto it = powerThrottleDisabledPids_.begin(); it != powerThrottleDisabledPids_.end(); ) {
-            if (!alivePids.count(*it)) it = powerThrottleDisabledPids_.erase(it);
+        for (auto it = powerThrottleDisabledPids_.begin(); scanComplete && it != powerThrottleDisabledPids_.end(); ) {
+            if (!alivePids.count(it->first)) { it = powerThrottleDisabledPids_.erase(it); journalDirty_ = true; }
             else ++it;
         }
         for (auto it = accessDeniedPids_.begin(); it != accessDeniedPids_.end(); ) {
@@ -1787,6 +2150,7 @@ public:
 
         sum.totalCpuPct = totalCorePct / std::max(1, topo_.logicalProcessors);
 
+        write_journal_unlocked();
         return sum;
     }
 
@@ -1811,7 +2175,7 @@ public:
         }
         const auto result = restart_dwm_unlocked();
         if (result == DwmRestart::Restarted) {
-            observeDwmAfterMs_ = qpc_now_ms() + cfg_.dwmHealCooldownSec * 1000.0;
+            begin_heal_cooldown_unlocked();
         } else {
             observeDwmAfterMs_ = qpc_now_ms();
         }
@@ -1904,7 +2268,7 @@ public:
                 std::to_string((int)cpu.hotThreadPct) + "%, total " +
                 std::to_string((int)cpu.totalCpuPct) + "%). Checking recovery target...");
             if (restart_dwm_unlocked(&cpu.hotThread, endMs) == DwmRestart::Restarted) {
-                observeDwmAfterMs_ = qpc_now_ms() + cfg_.dwmHealCooldownSec * 1000.0;
+                begin_heal_cooldown_unlocked();
             }
         }
     }
@@ -1930,7 +2294,7 @@ public:
         }
         dwmStall_.reset();
         dwmDegraded_.reset();
-        const bool allRestored = restore_owned_affinities_unlocked();
+        const bool allRestored = restore_all_owned_unlocked();
         observeDwmAfterMs_ = qpc_now_ms();
         if (!allRestored) {
             userPaused_ = true;
@@ -1949,7 +2313,8 @@ public:
 
     bool reload_config(bool cliNoCoreIso = false, std::optional<bool> cliAutoHeal = std::nullopt) {
         GuardConfig fresh{};
-        load_config_file(fresh);
+        std::vector<std::string> warnings;
+        load_config_file(fresh, {}, &warnings);
         if (cliNoCoreIso) fresh.isolateInteractiveCore = false;
         if (cliAutoHeal) fresh.autoHealDwm = *cliAutoHeal;
 
@@ -1957,18 +2322,17 @@ public:
         apply_topology_override(freshTopo, fresh.customDwmCoreMask);
 
         std::lock_guard<std::mutex> lk(mu_);
-        bool topoChanged = (freshTopo.interactiveLaneMask != topo_.interactiveLaneMask ||
-                            freshTopo.workloadLaneMask != topo_.workloadLaneMask ||
-                            !fresh.isolateInteractiveCore);
-        if (topoChanged) {
-            restore_owned_affinities_unlocked();
-        }
+        // Release everything first. A process that was just excluded, or dropped from a list,
+        // gets its original state back; whatever still qualifies is picked up on the next tick.
+        restore_all_owned_unlocked();
         cfg_.autoHealDwm = fresh.autoHealDwm;
         cfg_.autoHealMode = fresh.autoHealMode;
         cfg_.autoHealCountdownSec = fresh.autoHealCountdownSec;
         cfg_.isolateInteractiveCore = fresh.isolateInteractiveCore;
         cfg_.preferECore = fresh.preferECore;
         cfg_.neutralizeRunawayPrio15 = fresh.neutralizeRunawayPrio15;
+        cfg_.runawayIncludeRealtime = fresh.runawayIncludeRealtime;
+        cfg_.fixMmcssResponsiveness = fresh.fixMmcssResponsiveness;
         cfg_.enforceGpuPriorities = fresh.enforceGpuPriorities;
         cfg_.protectShellAndHooks = fresh.protectShellAndHooks;
         cfg_.throttleCompilers = fresh.throttleCompilers;
@@ -1987,7 +2351,13 @@ public:
         dwmDegraded_.reset();
         observeDwmAfterMs_ = qpc_now_ms();
         log("Reloaded config.ini live.");
+        log_config_warnings_unlocked(warnings);
         return true;
+    }
+
+    void report_config_warnings(const std::vector<std::string>& warnings) {
+        std::lock_guard<std::mutex> lk(mu_);
+        log_config_warnings_unlocked(warnings);
     }
 
     bool is_auto_paused() const { std::lock_guard<std::mutex> lk(mu_); return autoPaused_; }
@@ -2003,7 +2373,195 @@ public:
     void add_log(const std::string& msg) { std::lock_guard<std::mutex> lk(mu_); log(msg); }
 
 private:
+    static constexpr int RETIRED_AFFINITY_TICKS = 5;
+
+    void log_config_warnings_unlocked(const std::vector<std::string>& warnings) {
+        // The action log keeps 14 lines, so report the first few and count the rest.
+        constexpr size_t shown = 5;
+        for (size_t i = 0; i < warnings.size() && i < shown; ++i) log(warnings[i]);
+        if (warnings.size() > shown) {
+            log("config.ini: " + std::to_string(warnings.size() - shown) + " more ignored lines.");
+        }
+    }
+
+    void begin_heal_cooldown_unlocked() {
+        const double nowMs = qpc_now_ms();
+        const double cooldownMs = healBackoff_.on_heal(nowMs, cfg_.dwmHealCooldownSec * 1000.0);
+        observeDwmAfterMs_ = nowMs + cooldownMs;
+        if (healBackoff_.level() > 0) {
+            log("AUTO-HEAL: DWM stalled again soon after a restart, so the load is not a leak. "
+                "Next automatic heal no sooner than " + std::to_string((int)(cooldownMs / 1000.0)) + "s from now.");
+        }
+    }
+
+    // Undoes every change the daemon still owns. Returns whether all affinity masks are back;
+    // the other restores are best effort because their targets may refuse or be gone.
+    bool restore_all_owned_unlocked() {
+        const bool affinitiesRestored = restore_owned_affinities_unlocked();
+        restore_gpu_priorities_unlocked();
+        restore_thread_priorities_unlocked();
+        restore_compiler_throttles_unlocked();
+        restore_power_throttling_unlocked();
+        journalDirty_ = true;
+        write_journal_unlocked();
+        return affinitiesRestored;
+    }
+
+    void restore_gpu_priorities_unlocked() {
+        for (const auto& [pid, owned] : gpuPrioApplied_) {
+            if (!fnSetGpuPrio_ || owned.original == owned.applied) continue;
+            UniqueHandle process(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, FALSE, pid), CloseHandle);
+            if (!process || !process_created_at(process.get(), owned.creationTime)) continue;
+            // Leave it alone if something else has changed the class since.
+            if (query_gpu_priority(process.get()) != owned.applied) continue;
+            fnSetGpuPrio_(process.get(), static_cast<D3DKMT_SCHEDULINGPRIORITYCLASS>(owned.original));
+        }
+        gpuPrioApplied_.clear();
+    }
+
+    void restore_thread_priorities_unlocked() {
+        for (const auto& [tid, owned] : demotedThreads_) {
+            UniqueHandle thread(OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid), CloseHandle);
+            if (!thread || !thread_created_at(thread.get(), owned.creationTime)) continue;
+            if (GetThreadPriority(thread.get()) != THREAD_PRIORITY_BELOW_NORMAL) continue;
+            SetThreadPriority(thread.get(), owned.original);
+        }
+        demotedThreads_.clear();
+        runawayStreaks_.clear();
+    }
+
+    void restore_compiler_throttles_unlocked() {
+        for (const auto& [pid, owned] : throttledCompilers_) {
+            UniqueHandle process(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+            if (!process || !process_created_at(process.get(), owned.creationTime)) continue;
+            if (GetPriorityClass(process.get()) != IDLE_PRIORITY_CLASS) continue;
+            if (SetPriorityClass(process.get(), owned.originalClass)) reset_power_throttling(process.get());
+        }
+        throttledCompilers_.clear();
+    }
+
+    void restore_power_throttling_unlocked() {
+        for (const auto& [pid, creationTime] : powerThrottleDisabledPids_) {
+            UniqueHandle process(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+            if (process && process_created_at(process.get(), creationTime)) reset_power_throttling(process.get());
+        }
+        powerThrottleDisabledPids_.clear();
+    }
+
+    int query_gpu_priority(HANDLE process) const {
+        D3DKMT_SCHEDULINGPRIORITYCLASS current = D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL;
+        if (fnGetGpuPrio_ && fnGetGpuPrio_(process, &current) == 0 &&
+            current >= D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE && current <= D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME) {
+            return static_cast<int>(current);
+        }
+        return static_cast<int>(D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL);
+    }
+
+    // Called once for each process when it is first seen.
+    void adopt_inherited_state(const ProcSample& child, const ProcessSamples& cur) {
+        if (!child.parentPid || child.parentPid == child.pid) return;
+        const auto parentAlive = cur.find(child.parentPid);
+        const bool exempt = cfg_.excludedProcs.count(child.lowerName) > 0 ||
+                            cfg_.interactiveLaneProcs.count(child.lowerName) > 0 ||
+                            cfg_.runawayImmuneProcs.count(child.lowerName) > 0;
+
+        // Affinity mask handed down by a parent we confined.
+        DWORD_PTR parentOriginal = 0, parentApplied = 0;
+        if (auto owner = affinityApplied_.find(child.parentPid);
+            owner != affinityApplied_.end() && owner->second.creationTime <= child.creationTime) {
+            parentOriginal = owner->second.original;
+            parentApplied = owner->second.applied;
+        } else if (auto retired = retiredAffinity_.find(child.parentPid);
+                   retired != retiredAffinity_.end() && retired->second.creationTime <= child.creationTime &&
+                   // The PID must not already belong to a different, newer process.
+                   (parentAlive == cur.end() || parentAlive->second.creationTime == retired->second.creationTime)) {
+            parentOriginal = retired->second.original;
+            parentApplied = retired->second.applied;
+        }
+        if (parentApplied != 0 && !affinityApplied_.count(child.pid) && !accessDeniedPids_.count(child.pid)) {
+            UniqueHandle process(open_proc_cached(child.pid, SYNCHRONIZE | PROCESS_SET_INFORMATION |
+                                                  PROCESS_QUERY_INFORMATION), CloseHandle);
+            DWORD_PTR procMask = 0, sysMask = 0;
+            if (process && process_created_at(process.get(), child.creationTime) &&
+                GetProcessAffinityMask(process.get(), &procMask, &sysMask) && procMask == parentApplied) {
+                const DWORD_PTR original = parentOriginal & sysMask;
+                if (original != 0 && original != procMask) {
+                    std::ostringstream oss;
+                    if (exempt) {
+                        // Protected and excluded processes are never meant to be confined.
+                        if (SetProcessAffinityMask(process.get(), original)) {
+                            oss << "Core Lane [RELEASED]: " << wide_to_utf8(child.name) << " (PID " << child.pid
+                                << ") had inherited its parent's workload mask";
+                            log(oss.str());
+                        }
+                    } else {
+                        oss << "Core Lane [INHERITED]: " << wide_to_utf8(child.name) << " (PID " << child.pid
+                            << ") mask=0x" << std::hex << procMask << " from parent PID " << std::dec << child.parentPid;
+                        affinityApplied_.emplace(child.pid, OwnedAffinity{
+                            std::move(process), original, procMask, child.creationTime});
+                        journalDirty_ = true;
+                        log(oss.str());
+                    }
+                }
+            }
+        }
+
+        // Idle priority class handed down by a compiler driver we throttled (cargo run, ninja test, ...).
+        auto throttled = throttledCompilers_.find(child.parentPid);
+        if (throttled != throttledCompilers_.end() && throttled->second.creationTime <= child.creationTime &&
+            parentAlive != cur.end() && parentAlive->second.creationTime == throttled->second.creationTime &&
+            child.basePriority <= 4 && cfg_.compilerThrottleProcs.count(child.lowerName) == 0 &&
+            !accessDeniedPids_.count(child.pid)) {
+            UniqueHandle process(open_proc_cached(child.pid, PROCESS_SET_INFORMATION |
+                                                  PROCESS_QUERY_LIMITED_INFORMATION), CloseHandle);
+            if (process && process_created_at(process.get(), child.creationTime) &&
+                GetPriorityClass(process.get()) == IDLE_PRIORITY_CLASS &&
+                SetPriorityClass(process.get(), throttled->second.originalClass)) {
+                reset_power_throttling(process.get());
+                log("GOVERNOR: " + wide_to_utf8(child.name) + " (PID " + std::to_string(child.pid) +
+                    ") inherited Idle from a throttled build tool -> restored its priority class");
+            }
+        }
+    }
+
+    void write_journal_unlocked() {
+        if (!journalDirty_) return;
+        journalDirty_ = false;
+        if (journalPath_.empty()) return;
+        // The file exists for as long as the daemon runs, even with nothing owned: its presence
+        // after an unclean exit is what tells the next start that recovery is complete.
+        std::ostringstream out;
+        out << JOURNAL_HEADER << "\n";
+        for (const auto& [pid, owned] : affinityApplied_) {
+            out << "A " << pid << ' ' << owned.creationTime << ' '
+                << static_cast<uint64_t>(owned.original) << ' ' << static_cast<uint64_t>(owned.applied) << "\n";
+        }
+        for (const auto& [pid, owned] : gpuPrioApplied_) {
+            out << "G " << pid << ' ' << owned.creationTime << ' ' << owned.original << ' ' << owned.applied << "\n";
+        }
+        for (const auto& [tid, owned] : demotedThreads_) {
+            out << "T " << tid << ' ' << owned.creationTime << ' ' << owned.original << "\n";
+        }
+        for (const auto& [pid, owned] : throttledCompilers_) {
+            out << "C " << pid << ' ' << owned.creationTime << ' ' << owned.originalClass << "\n";
+        }
+        for (const auto& [pid, creationTime] : powerThrottleDisabledPids_) {
+            out << "P " << pid << ' ' << creationTime << "\n";
+        }
+        // Replace the file in one step so a crash never leaves half a journal behind.
+        const std::wstring temp = journalPath_ + L".tmp";
+        {
+            std::ofstream f{std::filesystem::path(temp), std::ios::binary | std::ios::trunc};
+            if (!f) return;
+            f << out.str();
+        }
+        if (!MoveFileExW(temp.c_str(), journalPath_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(temp.c_str());
+        }
+    }
+
     bool restore_owned_affinities_unlocked() {
+        retiredAffinity_.clear();
         for (auto it = affinityApplied_.begin(); it != affinityApplied_.end(); ) {
             const auto& owned = it->second;
             HANDLE process = owned.process.get();
@@ -2081,6 +2639,7 @@ private:
         log("Cleanly restarted dwm.exe (Windows respawns fresh compositor in ~300ms).");
         gpuPrioApplied_.erase(target.pid);
         powerThrottleDisabledPids_.erase(target.pid);
+        journalDirty_ = true;
         return DwmRestart::Restarted;
     }
 
@@ -2102,40 +2661,56 @@ private:
         return h;
     }
 
-    bool demote_runaway_thread(uint32_t tid, const std::wstring& procName, uint32_t pid, int prio, double pct) {
-        HANDLE hT = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid);
-        if (!hT) {
+    bool demote_runaway_thread(uint32_t tid, const ThreadSample& sample, const std::wstring& procName,
+                               uint32_t pid, double pct) {
+        UniqueHandle thread(OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid), CloseHandle);
+        if (!thread) {
             if (GetLastError() == ERROR_ACCESS_DENIED) accessDeniedTids_.insert(tid);
             return false;
         }
-        BOOL ok = SetThreadPriority(hT, THREAD_PRIORITY_BELOW_NORMAL);
-        CloseHandle(hT);
-        if (ok) {
-            std::ostringstream oss;
-            oss << "NEUTRALIZED runaway Prio-" << prio << " thread: " << wide_to_utf8(procName)
-                << " PID=" << pid << " TID=" << tid << " (" << std::fixed << std::setprecision(0)
-                << pct << "% core) -> BELOW_NORMAL";
-            log(oss.str());
-            return true;
+        if (!thread_created_at(thread.get(), sample.creationTime)) return false;
+        // Remember what the thread asked for, so Pause, Exit and crash recovery can give it back.
+        const int original = GetThreadPriority(thread.get());
+        if (original == THREAD_PRIORITY_ERROR_RETURN) return false;
+        if (original <= THREAD_PRIORITY_BELOW_NORMAL) {
+            // Already at or below our target relative priority; the class keeps it high. Skip it.
+            accessDeniedTids_.insert(tid);
+            return false;
         }
-        return false;
+        if (!SetThreadPriority(thread.get(), THREAD_PRIORITY_BELOW_NORMAL)) return false;
+        demotedThreads_[tid] = OwnedThreadPriority{sample.creationTime, original};
+        journalDirty_ = true;
+
+        std::ostringstream oss;
+        oss << "NEUTRALIZED runaway Prio-" << sample.priority << " thread: " << wide_to_utf8(procName)
+            << " PID=" << pid << " TID=" << tid << " (" << std::fixed << std::setprecision(0)
+            << pct << "% core) -> BELOW_NORMAL";
+        log(oss.str());
+        return true;
     }
 
-    void ensure_gpu_priority(uint32_t pid, D3DKMT_SCHEDULINGPRIORITYCLASS target, const std::wstring& procName) {
+    void ensure_gpu_priority(uint32_t pid, const ProcSample& sample, D3DKMT_SCHEDULINGPRIORITYCLASS target) {
         auto it = gpuPrioApplied_.find(pid);
-        if (it != gpuPrioApplied_.end() && it->second == (int)target) return;
+        const bool known = it != gpuPrioApplied_.end() && it->second.creationTime == sample.creationTime;
+        if (known && it->second.applied == (int)target) return;
 
-        HANDLE h = open_proc_cached(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION);
-        if (!h) return;
-        LONG nt = fnSetGpuPrio_(h, target);
-        CloseHandle(h);
-        if (nt == 0) {
-            gpuPrioApplied_[pid] = (int)target;
-            const char* label = "NORMAL(2)";
-            if (target == D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME) label = "REALTIME(5)";
-            else if (target == D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) label = "BELOW_NORMAL(1)";
-            log("WDDM GPU Priority: " + wide_to_utf8(procName) + " (PID " + std::to_string(pid) + ") -> " + label);
+        UniqueHandle process(open_proc_cached(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION), CloseHandle);
+        if (!process || !process_created_at(process.get(), sample.creationTime)) return;
+        const int original = known ? it->second.original : query_gpu_priority(process.get());
+        if (fnSetGpuPrio_(process.get(), target) != 0) return;
+        gpuPrioApplied_[pid] = OwnedGpuPriority{sample.creationTime, original, (int)target};
+        journalDirty_ = true;
+
+        const char* label = "NORMAL(2)";
+        switch (target) {
+            case D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE:         label = "IDLE(0)"; break;
+            case D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL: label = "BELOW_NORMAL(1)"; break;
+            case D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL:       label = "NORMAL(2)"; break;
+            case D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL: label = "ABOVE_NORMAL(3)"; break;
+            case D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH:         label = "HIGH(4)"; break;
+            case D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME:     label = "REALTIME(5)"; break;
         }
+        log("WDDM GPU Priority: " + wide_to_utf8(sample.name) + " (PID " + std::to_string(pid) + ") -> " + label);
     }
 
     void apply_affinity(uint32_t pid, const ProcSample& sample, DWORD_PTR mask, bool isInteractive) {
@@ -2156,29 +2731,33 @@ private:
         if (effective == 0 || effective == procMask) return;
 
         // Retain this exact process object across scans, pauses and DWM restarts.
-        auto it = affinityApplied_.emplace(pid, OwnedAffinity{std::move(process), procMask, effective}).first;
+        auto it = affinityApplied_.emplace(pid, OwnedAffinity{
+            std::move(process), procMask, effective, sample.creationTime}).first;
         if (!SetProcessAffinityMask(it->second.process.get(), effective)) {
             affinityApplied_.erase(it);
             return;
         }
+        journalDirty_ = true;
         std::ostringstream oss;
         oss << "Core Lane [" << (isInteractive ? "DWM-RESERVED" : "WORKLOAD") << "]: "
             << wide_to_utf8(sample.name) << " (PID " << pid << ") mask=0x" << std::hex << effective;
         log(oss.str());
     }
 
-    void disable_power_throttling(uint32_t pid) {
-        if (!fnSetProcInfo_ || powerThrottleDisabledPids_.count(pid)) return;
-        HANDLE h = open_proc_cached(pid, PROCESS_SET_INFORMATION);
-        if (!h) return;
+    void disable_power_throttling(uint32_t pid, const ProcSample& sample) {
+        if (!fnSetProcInfo_) return;
+        auto known = powerThrottleDisabledPids_.find(pid);
+        if (known != powerThrottleDisabledPids_.end() && known->second == sample.creationTime) return;
+        UniqueHandle process(open_proc_cached(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION), CloseHandle);
+        if (!process || !process_created_at(process.get(), sample.creationTime)) return;
         WCG_PROCESS_POWER_THROTTLING_STATE pts{};
         pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
         pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
         pts.StateMask = 0;
-        if (fnSetProcInfo_(h, ProcessPowerThrottling, &pts, sizeof(pts))) {
-            powerThrottleDisabledPids_.insert(pid);
+        if (fnSetProcInfo_(process.get(), ProcessPowerThrottling, &pts, sizeof(pts))) {
+            powerThrottleDisabledPids_[pid] = sample.creationTime;
+            journalDirty_ = true;
         }
-        CloseHandle(h);
     }
 
     void restore_normal_priority(uint32_t pid, const std::wstring& procName, int oldBasePrio) {
@@ -2191,20 +2770,22 @@ private:
         CloseHandle(h);
     }
 
-    void throttle_compiler(uint32_t pid, const std::wstring& procName) {
-        HANDLE h = open_proc_cached(pid, PROCESS_SET_INFORMATION);
-        if (!h) return;
-        if (SetPriorityClass(h, IDLE_PRIORITY_CLASS)) {
-            if (fnSetProcInfo_) {
-                WCG_PROCESS_POWER_THROTTLING_STATE pts{};
-                pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-                pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-                pts.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-                fnSetProcInfo_(h, ProcessPowerThrottling, &pts, sizeof(pts));
-            }
-            log("GOVERNOR: Throttled compiler " + wide_to_utf8(procName) + " (PID " + std::to_string(pid) + ") -> IDLE+EcoQoS");
+    void throttle_compiler(uint32_t pid, const ProcSample& sample) {
+        UniqueHandle process(open_proc_cached(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION), CloseHandle);
+        if (!process || !process_created_at(process.get(), sample.creationTime)) return;
+        const DWORD original = GetPriorityClass(process.get());
+        if (!is_restorable_priority_class(original)) return;
+        if (!SetPriorityClass(process.get(), IDLE_PRIORITY_CLASS)) return;
+        if (fnSetProcInfo_) {
+            WCG_PROCESS_POWER_THROTTLING_STATE pts{};
+            pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            pts.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            fnSetProcInfo_(process.get(), ProcessPowerThrottling, &pts, sizeof(pts));
         }
-        CloseHandle(h);
+        throttledCompilers_[pid] = OwnedThrottle{sample.creationTime, original};
+        journalDirty_ = true;
+        log("GOVERNOR: Throttled compiler " + wide_to_utf8(sample.name) + " (PID " + std::to_string(pid) + ") -> IDLE+EcoQoS");
     }
 
     mutable std::mutex mu_;
@@ -2216,17 +2797,46 @@ private:
     const ProcessSamples* testDwmSamples_ = nullptr;
 #endif
     PFN_D3DKMTSetProcessSchedulingPriorityClass fnSetGpuPrio_ = nullptr;
+    PFN_D3DKMTGetProcessSchedulingPriorityClass fnGetGpuPrio_ = nullptr;
     PFN_SetProcessInformation fnSetProcInfo_ = nullptr;
 
-    std::unordered_map<uint32_t, int> runawayStreaks_;
-    std::unordered_map<uint32_t, int> gpuPrioApplied_;
+    // Every change below is recorded with the identity of its target (creation time), so it can
+    // be undone on Pause, Exit and crash recovery without ever touching a reused PID or TID.
     struct OwnedAffinity {
         UniqueHandle process;
         DWORD_PTR original;
         DWORD_PTR applied;
+        uint64_t creationTime;
     };
+    struct RetiredAffinity {
+        uint64_t creationTime;
+        DWORD_PTR original;
+        DWORD_PTR applied;
+        int ticksLeft;
+    };
+    struct OwnedGpuPriority {
+        uint64_t creationTime;
+        int original;
+        int applied;
+    };
+    struct OwnedThreadPriority {
+        uint64_t creationTime;
+        int original;
+    };
+    struct OwnedThrottle {
+        uint64_t creationTime;
+        DWORD originalClass;
+    };
+    std::unordered_map<uint32_t, int> runawayStreaks_;
+    std::unordered_map<uint32_t, OwnedGpuPriority> gpuPrioApplied_;
     std::unordered_map<uint32_t, OwnedAffinity> affinityApplied_;
-    std::unordered_set<uint32_t> powerThrottleDisabledPids_;
+    std::unordered_map<uint32_t, RetiredAffinity> retiredAffinity_;
+    std::unordered_map<uint32_t, OwnedThreadPriority> demotedThreads_;
+    std::unordered_map<uint32_t, OwnedThrottle> throttledCompilers_;
+    std::unordered_map<uint32_t, uint64_t> powerThrottleDisabledPids_; // pid -> creation time
+    std::wstring journalPath_;
+    bool journalDirty_ = false;
+    HealBackoff healBackoff_;
     std::unordered_set<uint32_t> accessDeniedPids_;
     std::unordered_set<uint32_t> accessDeniedTids_;
     std::vector<ActionLogEntry> logs_;
@@ -2559,6 +3169,93 @@ static std::string extract_json_string(const std::string& json, const std::strin
     return (end < json.size()) ? json.substr(p + 1, end - (p + 1)) : std::string{};
 }
 
+// The tray runs elevated. Anything it opens through the shell would inherit that, and the handler
+// for a file type or URL comes from per-user registry keys that unelevated code can change. Ask
+// Explorer, which runs at the user's normal level, to do the launch instead.
+static bool shell_open_unelevated(const std::wstring& target, const std::wstring& arguments = {},
+                                  int showCommand = SW_SHOWNORMAL) {
+    ScopedCom com;
+    if (!com.initialized) return false;
+
+    bool launched = false;
+    IShellWindows* windows = nullptr;
+    IDispatch* desktop = nullptr;
+    IServiceProvider* provider = nullptr;
+    IShellBrowser* browser = nullptr;
+    IShellView* view = nullptr;
+    IDispatch* background = nullptr;
+    IShellFolderViewDual* folderView = nullptr;
+    IDispatch* application = nullptr;
+    IShellDispatch2* shell = nullptr;
+
+    VARIANT desktopLocation{};
+    VariantInit(&desktopLocation);
+    desktopLocation.vt = VT_I4;
+    desktopLocation.lVal = CSIDL_DESKTOP;
+    VARIANT empty{};
+    VariantInit(&empty);
+    long desktopHwnd = 0;
+
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                   IID_IShellWindows, reinterpret_cast<void**>(&windows))) && windows &&
+        windows->FindWindowSW(&desktopLocation, &empty, SWC_DESKTOP, &desktopHwnd,
+                              SWFO_NEEDDISPATCH, &desktop) == S_OK && desktop &&
+        SUCCEEDED(desktop->QueryInterface(IID_IServiceProvider, reinterpret_cast<void**>(&provider))) && provider &&
+        SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
+                                         reinterpret_cast<void**>(&browser))) && browser &&
+        SUCCEEDED(browser->QueryActiveShellView(&view)) && view &&
+        SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_IDispatch,
+                                      reinterpret_cast<void**>(&background))) && background &&
+        SUCCEEDED(background->QueryInterface(IID_IShellFolderViewDual,
+                                             reinterpret_cast<void**>(&folderView))) && folderView &&
+        SUCCEEDED(folderView->get_Application(&application)) && application &&
+        SUCCEEDED(application->QueryInterface(IID_IShellDispatch2, reinterpret_cast<void**>(&shell))) && shell) {
+        ScopedBstr file(target);
+        ScopedBstr parameters(arguments);
+        VARIANT args{};
+        VariantInit(&args);
+        if (!arguments.empty() && parameters.value) {
+            args.vt = VT_BSTR;
+            args.bstrVal = parameters.value; // owned by `parameters`
+        }
+        VARIANT show{};
+        VariantInit(&show);
+        show.vt = VT_I4;
+        show.lVal = showCommand;
+        launched = file.value && SUCCEEDED(shell->ShellExecute(file.value, args, empty, empty, show));
+    }
+
+    if (shell) shell->Release();
+    if (application) application->Release();
+    if (folderView) folderView->Release();
+    if (background) background->Release();
+    if (view) view->Release();
+    if (browser) browser->Release();
+    if (provider) provider->Release();
+    if (desktop) desktop->Release();
+    if (windows) windows->Release();
+    return launched;
+}
+
+static void open_config_for_editing(const std::wstring& configPath) {
+    if (shell_open_unelevated(configPath)) return;
+    // Explorer is not available (for example while the shell restarts). Fall back to the system
+    // Notepad by full path, which no per-user file association can redirect.
+    wchar_t systemDir[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (!length || length >= MAX_PATH) return;
+    const std::wstring notepad = std::wstring(systemDir, length) + L"\\notepad.exe";
+    std::wstring command = L"\"" + notepad + L"\" \"" + configPath + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(notepad.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                       nullptr, nullptr, &startup, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 enum class CheckResult { UpToDate, UpdateAvailable, Failed };
 
 static CheckResult check_latest_release_tag(std::string& outTag) {
@@ -2602,7 +3299,11 @@ static void run_manual_update_flow() {
             L").\n\nOpen the GitHub Releases page in your browser?";
         if (MessageBoxW(nullptr, msgText.c_str(), APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
             std::wstring url = L"https://github.com/" + std::wstring(GITHUB_REPO_W) + L"/releases/latest";
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (!shell_open_unelevated(url)) {
+                // Never start a browser from this elevated process; show the address instead.
+                std::wstring fallback = L"Could not open your browser. The release page is:\n\n" + url;
+                MessageBoxW(nullptr, fallback.c_str(), APP_NAME, MB_OK | MB_ICONINFORMATION);
+            }
         }
     }).detach();
 }
@@ -2803,7 +3504,7 @@ static void print_dashboard(
               << "% core  |  Hot TID " << sum.dwmHotTid << "=" << sum.dwmHotTidCpuPct
               << "% core  |  Private=" << sum.dwmPrivMb << " MB\n";
 
-    std::cout << "\n  [RUNAWAY PRIORITY >= 15 THREADS]\n";
+    std::cout << "\n  [RUNAWAY TIME-CRITICAL THREADS]\n";
     if (sum.hotRunaways.empty()) std::cout << "    (none)\n";
     else for (const auto& r : sum.hotRunaways) std::cout << "    ! " << r << "\n";
 
@@ -3390,7 +4091,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case ID_MENU_OPEN_CONFIG: {
                     std::wstring cfgPath = get_config_path();
                     write_default_config_if_missing(cfgPath);
-                    ShellExecuteW(nullptr, L"open", cfgPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    open_config_for_editing(cfgPath);
                     break;
                 }
                 case ID_MENU_RELOAD_CONFIG: {
@@ -3475,10 +4176,12 @@ static void print_help() {
         << "  (default / --tray)   Run silently in the System Tray (auto-elevates via UAC)\n"
         << "  --silent             Run completely hidden (no tray icon, no console)\n"
         << "  --monitor            Open live read-only telemetry console (works alongside daemon)\n"
-        << "  --once               Print one live diagnostic snapshot and exit\n\n"
+        << "  --once               Print one live diagnostic snapshot and exit\n"
+        << "  --dump-topology      Print the CPU core/L3 layout and the lanes chosen from it (for bug reports)\n\n"
         << "One-Click Setup:\n"
-        << "  --install            Copy to %ProgramFiles%\\WinCompositorGuard, register zero-UAC logon task, fix MMCSS, and start\n"
-        << "  --uninstall          Stop daemon and remove Windows logon task\n"
+        << "  --install            Copy to %ProgramFiles%\\WinCompositorGuard, register zero-UAC logon task, and start\n"
+        << "  --uninstall          Stop daemon, remove the logon task and the installed files\n"
+        << "  --uninstall --purge  Same, and also delete config.ini\n"
         << "  --heal-dwm           Perform clean dwm.exe restart (~300ms) and exit\n"
         << "  --no-auto-heal       Disable automatic DWM stall restart\n"
         << "  --no-core-iso        Disable dedicated interactive core isolation\n"
@@ -3490,6 +4193,7 @@ enum class OneShot { None, Install, Uninstall, Heal };
 constexpr DWORD INSTALL_COPY_FAILED = 5;
 constexpr DWORD TASK_REGISTRATION_FAILED = 6;
 constexpr DWORD INSTALLED_START_FAILED = 7;
+static bool g_purgeOnUninstall = false; // --uninstall --purge
 
 struct ChildExit {
     std::optional<DWORD> code;
@@ -3517,13 +4221,23 @@ static ChildExit launch_and_wait(const std::wstring& image, const wchar_t* args,
 }
 
 static int report_one_shot(OneShot command, DWORD status) {
-    if (status == 0) {
-        if (command == OneShot::Uninstall) {
-            attach_or_alloc_console(false);
-            std::cout << "WinCompositorGuard startup task removed and daemon stopped.\n";
+    if (command == OneShot::Uninstall && status == 0) {
+        attach_or_alloc_console(false);
+        std::cout << "WinCompositorGuard daemon stopped and logon task removed.\n";
+        // Checked on disk, not taken from the status: the removal may have run in an elevated child.
+        const std::wstring dir = install_dir_path();
+        if (dir.empty() || GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            std::cout << "Installed files removed.\n";
+        } else {
+            std::cout << "The installed copy is still in use. Windows will delete it at the next restart.\n";
+        }
+        if (!g_purgeOnUninstall) {
+            std::cout << "config.ini was kept in %LOCALAPPDATA%\\WinCompositorGuard. "
+                         "Use --uninstall --purge to delete it too.\n";
         }
         return 0;
     }
+    if (status == 0) return 0;
 
     attach_or_alloc_console(false);
     switch (status) {
@@ -3566,19 +4280,75 @@ static int report_one_shot(OneShot command, DWORD status) {
     return static_cast<int>(status);
 }
 
+// Removes the files --install put into `dir`, then the directory itself if nothing else is in
+// it. Returns true once the directory is gone.
+static bool remove_install_dir(const std::wstring& dir) {
+    if (dir.empty()) return true;
+    const std::wstring exe = dir + L"\\WinCompositorGuard.exe";
+    DeleteFileW((exe + L".old").c_str());
+    DeleteFileW((dir + L"\\owned-state.journal").c_str());
+    DeleteFileW((dir + L"\\owned-state.journal.tmp").c_str());
+
+    const auto exists = [&] { return GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    // The daemon that just released its lease may need a moment to finish exiting.
+    for (int attempt = 0; attempt < 10 && exists() && !DeleteFileW(exe.c_str()); ++attempt) Sleep(100);
+    if (exists()) {
+        // Still mapped: the uninstaller is running from this very file. A running image cannot be
+        // deleted, but it can be renamed within its volume, so move it out of the way and let
+        // Windows delete it at the next boot.
+        wchar_t tempDir[MAX_PATH]{};
+        const DWORD length = GetTempPathW(MAX_PATH, tempDir);
+        const std::wstring parked = (length && length < MAX_PATH)
+            ? std::wstring(tempDir, length) + L"WinCompositorGuard-removed-" +
+                  std::to_wstring(GetCurrentProcessId()) + L".exe"
+            : std::wstring();
+        if (!parked.empty() && MoveFileExW(exe.c_str(), parked.c_str(), 0)) {
+            MoveFileExW(parked.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        } else {
+            // Another volume: leave it in place and have the file and folder removed at boot.
+            MoveFileExW(exe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    RemoveDirectoryW(dir.c_str()); // succeeds only when the directory is empty
+    return GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
+static void remove_installed_files(bool purgeConfig) {
+    remove_install_dir(install_dir_path());
+    if (!purgeConfig) return;
+    const std::wstring data = appdata_dir_path();
+    if (data.empty()) return;
+    DeleteFileW((data + L"\\config.ini").c_str());
+    DeleteFileW((data + L"\\WinCompositorGuard.exe").c_str());
+    DeleteFileW((data + L"\\WinCompositorGuard.exe.old").c_str());
+    RemoveDirectoryW(data.c_str());
+}
+
 static DWORD run_setup(OneShot command) {
     const LifecycleNames names;
     NamedMutex maintenance(names.maintenance);
     NamedMutex daemon(names.daemon);
-    const auto access = acquire_daemon_for_maintenance(maintenance, daemon, names);
+    auto access = acquire_daemon_for_maintenance(maintenance, daemon, names);
+    // The daemon was killed before it could restore. If this process now holds its lease and it
+    // left a journal behind, undo its changes here instead of asking the user to reboot.
+    if (access == MaintenanceAccess::UncleanShutdown && daemon.owned() &&
+        recover_owned_state(get_journal_path()).has_value()) {
+        access = MaintenanceAccess::Ready;
+    }
     if (access != MaintenanceAccess::Ready) return static_cast<DWORD>(access);
-    if (command == OneShot::Uninstall) return uninstall_autostart_task() ? 0 : 1;
+    // Holding the lease means no daemon is running, so any journal still on disk is stale.
+    recover_owned_state(get_journal_path());
+    if (command == OneShot::Uninstall) {
+        if (!uninstall_autostart_task()) return 1;
+        remove_installed_files(g_purgeOnUninstall);
+        return 0;
+    }
 
     std::wstring installedExe;
     const auto installed = install_autostart_task(get_self_exe_path(), &installedExe);
     if (installed == TaskInstall::CopyFailed) return INSTALL_COPY_FAILED;
     if (installed != TaskInstall::Ready) return TASK_REGISTRATION_FAILED;
-    if (read_mmcss_responsiveness() == 0) fix_mmcss_responsiveness();
 
     // Keep the maintenance gate until the launch request is issued. A scheduled
     // start then takes the gate and checks that the task still exists.
@@ -3608,6 +4378,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     bool previewToastNotify = false;
     bool scheduledStart = false;
     bool disableCoreIsolation = false;
+    bool dumpTopologyMode = false;
     std::optional<bool> autoHealOverride;
 
     for (int i = 1; i < argc; ++i) {
@@ -3619,6 +4390,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         else if (a == L"--scheduled") scheduledStart = true;
         else if (a == L"--install") installMode = true;
         else if (a == L"--uninstall") uninstallMode = true;
+        else if (a == L"--purge") g_purgeOnUninstall = true;
+        else if (a == L"--dump-topology") dumpTopologyMode = true;
         else if (a == L"--heal-dwm" || a == L"--heal-dwm-now" || a == L"--heal-now") healNowMode = true;
         else if (a == L"--auto-heal-dwm") autoHealOverride = true;
         else if (a == L"--no-auto-heal") autoHealOverride = false;
@@ -3633,6 +4406,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     if (helpMode) {
         attach_or_alloc_console(true);
         print_help();
+        return 0;
+    }
+
+    if (dumpTopologyMode) {
+        attach_or_alloc_console(true);
+        print_topology_dump(std::cout);
+        std::cout.flush();
         return 0;
     }
 
@@ -3700,18 +4480,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     std::optional<DaemonRegistration> daemon;
     if (!cfg.monitorOnly && command == OneShot::None) {
         daemon.emplace();
-        const auto started = daemon->start(scheduledStart ? is_autostart_installed : nullptr);
+        // If the previous instance was killed, undo what it still held from its crash journal.
+        bool (*recover)() = [] { return recover_owned_state(get_journal_path()).has_value(); };
+        const auto started = daemon->start(scheduledStart ? is_autostart_installed : nullptr,
+                                           MAINTENANCE_WAIT_MS, elevated ? recover : nullptr);
         if (started != DaemonStart::Ready) return started == DaemonStart::Failed ? 1 : 0;
+        if (elevated) recover(); // a journal left by an instance whose lease was already reclaimed
         // Clean up any leftover .old binary from a previous update.
         DeleteFileW((get_self_exe_path() + L".old").c_str());
     }
 
-    load_config_file(cfg);
+    std::vector<std::string> configWarnings;
+    load_config_file(cfg, {}, &configWarnings);
     if (disableCoreIsolation) cfg.isolateInteractiveCore = false;
     if (autoHealOverride) cfg.autoHealDwm = *autoHealOverride;
 
-    // Automatically fix MMCSS SystemResponsiveness = 0 -> 10 when running elevated
-    if (elevated && !cfg.monitorOnly && read_mmcss_responsiveness() == 0) {
+    // Opt-in only (fix_mmcss_responsiveness = 1): this is a persistent registry write.
+    if (elevated && !cfg.monitorOnly && cfg.fixMmcssResponsiveness && read_mmcss_responsiveness() == 0) {
         fix_mmcss_responsiveness();
     }
 
@@ -3721,6 +4506,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     CpuTopology topo = detect_cpu_topology(cfg.preferECore);
     apply_topology_override(topo, cfg.customDwmCoreMask);
     StabilityEngine engine(cfg, topo, elevated, daemon ? daemon->request() : nullptr);
+    engine.report_config_warnings(configWarnings);
+    if (daemon && elevated) engine.set_journal_path(get_journal_path());
 
     if (command == OneShot::Heal) {
         const auto status = engine.restart_dwm_cleanly();
@@ -3861,5 +4648,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
 
     if (guardThread.joinable()) guardThread.join();
     compMon.stop();
+    engine.close_journal();
     return 0;
 }

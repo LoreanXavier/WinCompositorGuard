@@ -1,0 +1,62 @@
+name: Bug report
+description: Stutter got worse, a core was picked wrongly, an app misbehaves, or setup failed
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The command outputs below let the problem be reproduced without your hardware, so please include what your version supports.
+  - type: input
+    id: version
+    attributes:
+      label: WinCompositorGuard version
+      placeholder: v1.1.6
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU, GPU, displays
+      placeholder: Core Ultra 5 125H, RTX 4060 Laptop, 2560x1600 @ 165 Hz
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      placeholder: Windows 11 24H2 (26100.2605)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include which apps or games were running and whether it also happens with the guard paused.
+    validations:
+      required: true
+  - type: textarea
+    id: topology
+    attributes:
+      label: Output of `WinCompositorGuard.exe --dump-topology` (v1.1.6 and later)
+      description: Contains only the CPU core and cache layout, and becomes a regression test. v1.1.5 and earlier do not know this option and would start the tray app instead, so skip this field on those versions.
+      render: text
+  - type: textarea
+    id: once
+    attributes:
+      label: Output of `WinCompositorGuard.exe --once` (while the problem is happening, if possible)
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: Changes you made to config.ini
+      description: Leave empty if you use the defaults.
+      render: ini
+  - type: checkboxes
+    id: after-uninstall
+    attributes:
+      label: If the problem remains after uninstalling
+      description: Tick what you have already checked.
+      options:
+        - label: The **WinCompositorGuard** task is gone from Task Scheduler
+        - label: No `WinCompositorGuard.exe` process is running in Task Manager
+        - label: I restarted Windows after uninstalling

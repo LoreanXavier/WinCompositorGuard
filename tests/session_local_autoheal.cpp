@@ -118,7 +118,32 @@ static void test_handle_validation() {
     check(!matches_dwm_thread(GetCurrentThread(), thread), "Reject a thread with the wrong owner");
 }
 
+static void test_heal_backoff() {
+    const double minute = 60000.0;
+    const double base = minute;
+    HealBackoff backoff;
+    check(backoff.on_heal(0.0, base) == base && backoff.level() == 0,
+          "The first heal uses the base cooldown");
+    check(backoff.on_heal(3 * minute, base) == 2 * base && backoff.level() == 1,
+          "A relapse soon after a heal doubles the cooldown");
+    check(backoff.on_heal(8 * minute, base) == 4 * base && backoff.level() == 2,
+          "Each further relapse doubles it again");
+    const double quietUntil = 8 * minute + 4 * base + HealBackoff::RELAPSE_WINDOW_MS;
+    check(backoff.on_heal(quietUntil, base) == base && backoff.level() == 0,
+          "A long healthy stretch returns to the base cooldown");
+
+    double now = quietUntil;
+    double cooldown = base;
+    for (int i = 0; i < 12; ++i) {
+        now += cooldown + minute;
+        cooldown = backoff.on_heal(now, base);
+    }
+    check(backoff.level() == HealBackoff::MAX_LEVEL && cooldown == base * (1 << HealBackoff::MAX_LEVEL),
+          "The cooldown is capped");
+}
+
 int main() {
+    test_heal_backoff();
     test_selection_and_cpu();
     test_elapsed_time();
     test_resets();

@@ -6,8 +6,8 @@
 #endif
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,1,5,0
-PRODUCTVERSION  1,1,5,0
+FILEVERSION     1,1,6,0
+PRODUCTVERSION  1,1,6,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS_NT_WINDOWS32
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "LoreanXavier\0"
             VALUE "FileDescription",  "WinCompositorGuard - Windows Compositor & Input Stability Daemon\0"
-            VALUE "FileVersion",      "1.1.5.0\0"
+            VALUE "FileVersion",      "1.1.6.0\0"
             VALUE "InternalName",     "WinCompositorGuard\0"
             VALUE "LegalCopyright",   "MIT License\0"
             VALUE "OriginalFilename", "WinCompositorGuard.exe\0"
             VALUE "ProductName",      "WinCompositorGuard\0"
-            VALUE "ProductVersion",   "1.1.5.0\0"
+            VALUE "ProductVersion",   "1.1.6.0\0"
         END
     END
     BLOCK "VarFileInfo"

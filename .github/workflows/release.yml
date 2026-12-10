@@ -1,11 +1,10 @@
 name: Build and Release
 
+# Release builds only: a pushed v* tag, or a manual run to exercise signing. Pushes to main and
+# pull requests are built and tested by ci.yml, which has no write access and no secrets.
 on:
   push:
-    branches: [ main ]
     tags: [ "v*" ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       signing_policy:
@@ -27,7 +26,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # Every action below is pinned to a full commit SHA: these steps run with the release token
+      # and the signing secret, and a tag can be moved to different code while a SHA cannot.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Configure and build (MSVC static x64)
         shell: pwsh
@@ -51,16 +52,20 @@ jobs:
       - name: Upload unsigned binary for SignPath
         id: upload-unsigned
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: WinCompositorGuard-unsigned
           path: build/WinCompositorGuard.exe
 
       - name: Sign binary via SignPath Foundation
+        # Tag builds are signed only once the SignPath production certificate is assigned to the
+        # release-signing policy: set the repository variable SIGNPATH_RELEASE_SIGNING to "true"
+        # then. Until that day a tag publishes an unsigned release instead of failing here.
         if: >-
-          (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) &&
+          (github.event_name == 'workflow_dispatch' ||
+           (startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_RELEASE_SIGNING == 'true')) &&
           vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -72,7 +77,8 @@ jobs:
 
       - name: Replace binary with signed copy and verify signature
         if: >-
-          (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) &&
+          (github.event_name == 'workflow_dispatch' ||
+           (startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_RELEASE_SIGNING == 'true')) &&
           vars.SIGNPATH_ORGANIZATION_ID != ''
         shell: pwsh
         run: |
@@ -99,7 +105,7 @@ jobs:
           Get-Content build\SHA256SUMS.txt
 
       - name: Upload final build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: WinCompositorGuard-x64
           path: |
@@ -108,7 +114,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             build/WinCompositorGuard.exe
@@ -116,6 +122,6 @@ jobs:
 
       - name: Attest build provenance
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: build/WinCompositorGuard.exe

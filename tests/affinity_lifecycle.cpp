@@ -357,6 +357,235 @@ void test_affinity(const TestMasks& masks) {
     check(read_mask(workload.handle()) == masks.otherWorkloadCpu, "restore overwrote an external affinity edit");
 }
 
+void end_child(const Child& child) {
+    check(TerminateProcess(child.handle(), 0) &&
+          WaitForSingleObject(child.handle(), waitMs) == WAIT_OBJECT_0, "end a disposable child");
+}
+
+// A sample that looks as if `parent` had started `child`. Windows hands a new process its
+// parent's affinity mask and, for an Idle parent, its priority class; the tests set those on
+// the child directly because every disposable child is really started by the test itself.
+ProcSample child_of(const Child& child, const Child& parent) {
+    auto sample = sample_for(child.pid);
+    sample.parentPid = parent.pid;
+    return sample;
+}
+
+void test_inherited_affinity(const TestMasks& masks) {
+    auto cfg = test_config();
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create inherited-affinity shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+
+    Child launcher(L"idle");
+    set_mask(launcher, masks.baseline());
+    const Samples before{{launcher.pid, sample_for(launcher.pid)}};
+    engine.step(before, before, 1.0);
+    check(read_mask(launcher.handle()) == masks.oneWorkloadCpu, "launcher was not confined");
+
+    Child game(L"idle");      // started by the confined launcher
+    Child shell(L"idle");     // a protected process started by the confined launcher
+    Child unrelated(L"idle"); // happens to carry the same mask, but the guard never set it
+    for (const Child* child : {&game, &shell, &unrelated}) set_mask(*child, masks.oneWorkloadCpu);
+
+    Samples after = before;
+    after.emplace(game.pid, child_of(game, launcher));
+    auto shellSample = child_of(shell, launcher);
+    shellSample.lowerName = L"explorer.exe";
+    after.emplace(shell.pid, std::move(shellSample));
+    after.emplace(unrelated.pid, sample_for(unrelated.pid));
+    engine.step(before, after, 1.0);
+    check(engine.total_affinity_isolated() == 2, "an inherited workload mask was not taken into ownership");
+    check(read_mask(game.handle()) == masks.oneWorkloadCpu, "adopting an inherited mask changed it");
+    check(read_mask(shell.handle()) == masks.baseline(), "a protected process kept an inherited workload mask");
+
+    check(engine.set_paused(true), "pause with an inherited mask");
+    check(read_mask(launcher.handle()) == masks.baseline(), "pause did not restore the launcher");
+    check(read_mask(game.handle()) == masks.baseline(), "pause left the launcher's child confined");
+    check(read_mask(unrelated.handle()) == masks.oneWorkloadCpu, "pause changed a mask the guard never set");
+
+    // A launcher that exits right after starting the real program: the child is first seen
+    // one tick after its parent is gone.
+    check(engine.set_paused(false), "resume before the launcher exits");
+    engine.step(after, after, 1.0);
+    check(read_mask(launcher.handle()) == masks.oneWorkloadCpu, "launcher was not confined again after resume");
+    end_child(launcher);
+    Samples withoutLauncher = after;
+    withoutLauncher.erase(launcher.pid);
+    engine.step(after, withoutLauncher, 1.0);
+
+    Child late(L"idle");
+    set_mask(late, masks.oneWorkloadCpu);
+    Samples withLate = withoutLauncher;
+    withLate.emplace(late.pid, child_of(late, launcher));
+    engine.step(withoutLauncher, withLate, 1.0);
+    check(engine.set_paused(true), "pause after the launcher exited");
+    check(read_mask(late.handle()) == masks.baseline(),
+          "a child first seen after its launcher exited stayed confined");
+}
+
+void test_compiler_throttle() {
+    auto cfg = test_config();
+    cfg.throttleCompilers = true;
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create compiler-throttle shutdown event");
+    StabilityEngine engine(cfg, CpuTopology{}, true, shutdown.get());
+
+    Child buildTool(L"idle");
+    auto toolSample = sample_for(buildTool.pid);
+    toolSample.lowerName = L"cargo.exe";
+    const Samples before{{buildTool.pid, std::move(toolSample)}};
+    engine.step(before, before, 1.0);
+    check(GetPriorityClass(buildTool.handle()) == IDLE_PRIORITY_CLASS, "build tool was not throttled");
+
+    // `cargo run`: the program inherits Idle from the throttled build tool.
+    Child program(L"idle");
+    check(SetPriorityClass(program.handle(), IDLE_PRIORITY_CLASS), "model an inherited Idle priority class");
+    auto programSample = child_of(program, buildTool);
+    programSample.lowerName = L"game.exe";
+    Samples after = before;
+    after.emplace(program.pid, std::move(programSample));
+    engine.step(before, after, 1.0);
+    check(GetPriorityClass(program.handle()) == NORMAL_PRIORITY_CLASS,
+          "a program started by a throttled build tool stayed at Idle");
+    check(GetPriorityClass(buildTool.handle()) == IDLE_PRIORITY_CLASS, "the build tool itself lost its throttle");
+
+    check(engine.set_paused(true), "pause with a throttled build tool");
+    check(GetPriorityClass(buildTool.handle()) == NORMAL_PRIORITY_CLASS,
+          "pause did not give the build tool its priority class back");
+}
+
+void test_runaway_thread() {
+    auto cfg = test_config();
+    cfg.neutralizeRunawayPrio15 = true;
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create runaway-thread shutdown event");
+    StabilityEngine engine(cfg, CpuTopology{}, true, shutdown.get());
+
+    Child worker(L"idle");
+    const HANDLE thread = worker.primary_thread();
+    const uint32_t tid = GetThreadId(thread);
+    FILETIME created{}, exited{}, kernel{}, user{};
+    check(tid && GetThreadTimes(thread, &created, &exited, &kernel, &user), "read the stand-in thread identity");
+    check(SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL), "make the stand-in thread time-critical");
+
+    // The stand-in sleeps. Describe it to the engine as one thread that burns a full core.
+    Samples samples{{worker.pid, sample_for(worker.pid)}};
+    auto& threads = samples.at(worker.pid).threads;
+    threads.clear();
+    ThreadSample hot{};
+    hot.tid = tid;
+    hot.creationTime = filetime_ticks(created);
+    hot.priority = 15;
+    hot.basePriority = 15;
+    threads.emplace(tid, hot);
+    const auto tick = [&] {
+        const Samples previous = samples;
+        samples.at(worker.pid).threads.at(tid).totalTime100ns += 10000000; // one second of CPU
+        engine.step(previous, samples, 1.0);
+    };
+
+    tick();
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL, "a single hot tick demoted the thread");
+    tick();
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_BELOW_NORMAL && engine.total_neutralized() == 1,
+          "a sustained time-critical spinner was not demoted");
+    tick();
+    tick();
+    tick();
+    check(engine.total_neutralized() == 1, "an already demoted thread was demoted again");
+
+    check(engine.set_paused(true), "pause with a demoted thread");
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL,
+          "pause did not give the thread its priority back");
+
+    // Priority 16 and above (realtime class, MMCSS audio/video) is left alone unless asked for.
+    check(engine.set_paused(false), "resume before the realtime check");
+    samples.at(worker.pid).threads.at(tid).priority = 24;
+    tick();
+    tick();
+    tick();
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL && engine.total_neutralized() == 1,
+          "a priority 24 thread was demoted without runaway_include_realtime");
+    cfg.runawayIncludeRealtime = true;
+    tick();
+    tick();
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_BELOW_NORMAL && engine.total_neutralized() == 2,
+          "runaway_include_realtime did not extend the range");
+    check(engine.set_paused(true), "pause after the realtime check");
+}
+
+void write_journal(const std::wstring& path, const std::string& records) {
+    std::ofstream out{std::filesystem::path(path), std::ios::binary | std::ios::trunc};
+    out << JOURNAL_HEADER << "\n" << records;
+    check(static_cast<bool>(out), "write a journal by hand");
+}
+
+bool file_exists(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void test_crash_journal(const TestMasks& masks) {
+    wchar_t tempDir[MAX_PATH]{};
+    check(GetTempPathW(MAX_PATH, tempDir) != 0, "locate the temporary directory");
+    const std::wstring path = std::wstring(tempDir) + L"wcg-journal-test-" +
+        std::to_wstring(GetCurrentProcessId()) + L".journal";
+    DeleteFileW(path.c_str());
+
+    Child workload(L"idle");
+    set_mask(workload, masks.baseline());
+    const auto sample = sample_for(workload.pid);
+    const Samples samples{{workload.pid, sample}};
+    {
+        auto cfg = test_config();
+        UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        check(!!shutdown, "create journal shutdown event");
+        StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+        engine.set_journal_path(path);
+        check(file_exists(path), "a running daemon must always keep a journal");
+        engine.step(samples, samples, 1.0);
+        check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "journal test workload was not confined");
+        // The engine goes away without restoring anything, as if the daemon had been killed.
+    }
+    check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "the killed daemon's mask is still in place");
+    auto recovered = recover_owned_state(path);
+    check(recovered && *recovered == 1, "the journal did not account for the confined workload");
+    check(read_mask(workload.handle()) == masks.baseline(), "recovery did not restore the original mask");
+    check(!file_exists(path), "recovery left the journal behind");
+    check(!recover_owned_state(path), "a missing journal was reported as a recovery");
+
+    // A record must never reach a different process that reuses the PID...
+    set_mask(workload, masks.oneWorkloadCpu);
+    const auto record = [&](uint64_t creationTime, DWORD_PTR applied) {
+        return "A " + std::to_string(workload.pid) + " " + std::to_string(creationTime) + " " +
+            std::to_string(masks.baseline()) + " " + std::to_string(applied) + "\n";
+    };
+    write_journal(path, record(sample.creationTime + 1, masks.oneWorkloadCpu));
+    recovered = recover_owned_state(path);
+    check(recovered && *recovered == 0 && read_mask(workload.handle()) == masks.oneWorkloadCpu,
+          "recovery acted on a process with a different creation time");
+    // ...or overwrite a mask that something else has changed since.
+    write_journal(path, record(sample.creationTime, masks.otherWorkloadCpu));
+    recovered = recover_owned_state(path);
+    check(recovered && *recovered == 0 && read_mask(workload.handle()) == masks.oneWorkloadCpu,
+          "recovery overwrote a mask the daemon no longer owned");
+
+    // A clean shutdown leaves nothing to recover.
+    set_mask(workload, masks.baseline());
+    {
+        auto cfg = test_config();
+        UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        check(!!shutdown, "create clean-exit shutdown event");
+        StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+        engine.set_journal_path(path);
+        engine.step(samples, samples, 1.0);
+        check(engine.set_paused(true), "restore before a clean exit");
+        engine.close_journal();
+    }
+    check(read_mask(workload.handle()) == masks.baseline() && !file_exists(path),
+          "a clean exit left a journal behind");
+}
+
 std::wstring wide_arg(const std::string& value) {
     return {value.begin(), value.end()};
 }
@@ -557,6 +786,8 @@ int main(int argc, char** argv) {
         test_publication_and_scheduled_start();
         test_shutdown_resume();
         test_observe_dwm();
+        test_compiler_throttle();
+        test_runaway_thread();
 
         auto available = read_mask(GetCurrentProcess());
         const auto first = available & -available;
@@ -571,6 +802,8 @@ int main(int argc, char** argv) {
         const TestMasks masks{first, second, third};
         test_shutdown_step(masks);
         test_affinity(masks);
+        test_inherited_affinity(masks);
+        test_crash_journal(masks);
         test_handoff(masks, L"cooperative", MaintenanceAccess::Ready);
         test_handoff(masks, L"legacy", MaintenanceAccess::NoShutdownChannel);
         test_handoff(masks, L"stalled", MaintenanceAccess::Unavailable);

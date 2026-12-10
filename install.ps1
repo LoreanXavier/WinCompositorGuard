@@ -25,20 +25,34 @@ try {
     Write-Host "Downloading WinCompositorGuard $($release.tag_name)..."
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempExe -UseBasicParsing
 
-    # Verify SHA256 against SHA256SUMS.txt before executing (handles PowerShell 5.1 byte[] Content)
+    # Verify SHA256 against SHA256SUMS.txt before executing (handles PowerShell 5.1 byte[] Content).
+    # A release without a usable checksum is refused: the binary is about to run elevated.
     $sumAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-    if ($sumAsset) {
-        $sumResp = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing
-        $sums = if ($sumResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($sumResp.Content) } else { [string]$sumResp.Content }
-        $matchLine = ($sums -split "`r?`n" | Where-Object { $_ -match "WinCompositorGuard\.exe" } | Select-Object -First 1)
-        if ($matchLine) {
-            $expected = ($matchLine -replace "\s+.*$", "").Trim().ToLower()
-            $actual = (Get-FileHash -LiteralPath $tempExe -Algorithm SHA256).Hash.ToLower()
-            if ($actual -ne $expected) {
-                throw "SHA256 mismatch: expected $expected, got $actual"
-            }
-            Write-Host "SHA256 verified: $actual"
-        }
+    if (-not $sumAsset) {
+        throw "Release $($release.tag_name) has no SHA256SUMS.txt, so the download cannot be verified. Nothing was installed."
+    }
+    $sumResp = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing
+    $sums = if ($sumResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($sumResp.Content) } else { [string]$sumResp.Content }
+    $matchLine = ($sums -split "`r?`n" | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?WinCompositorGuard\.exe\s*$" } | Select-Object -First 1)
+    if (-not $matchLine) {
+        throw "SHA256SUMS.txt in release $($release.tag_name) has no entry for WinCompositorGuard.exe. Nothing was installed."
+    }
+    $expected = ($matchLine -replace "\s+.*$", "").Trim().ToLower()
+    $actual = (Get-FileHash -LiteralPath $tempExe -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $expected) {
+        throw "SHA256 mismatch: expected $expected, got $actual"
+    }
+    Write-Host "SHA256 verified: $actual"
+
+    # The checksum only proves the download matches the release. An Authenticode signature also
+    # proves who built it. Unsigned releases are still accepted; a broken signature never is.
+    $sig = Get-AuthenticodeSignature -LiteralPath $tempExe
+    if ($sig.Status -eq "Valid") {
+        Write-Host "Signature verified: $($sig.SignerCertificate.Subject)"
+    } elseif ($sig.Status -eq "NotSigned") {
+        Write-Host "Note: this release is not code-signed. Windows SmartScreen or your antivirus may warn about it."
+    } else {
+        throw "The downloaded file has an invalid signature ($($sig.Status): $($sig.StatusMessage)). Nothing was installed."
     }
 
     Write-Host "Installing elevated zero-UAC logon task and starting WinCompositorGuard..."

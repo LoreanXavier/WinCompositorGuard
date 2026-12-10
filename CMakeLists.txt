@@ -41,4 +41,22 @@ if (BUILD_TESTING)
     target_link_libraries(session_local_autoheal_test PRIVATE ${wcg_windows_libraries})
     add_test(NAME session_local_autoheal COMMAND session_local_autoheal_test)
     set_tests_properties(session_local_autoheal PROPERTIES TIMEOUT 30)
+
+    add_executable(cpu_topology_test tests/cpu_topology.cpp)
+    target_link_libraries(cpu_topology_test PRIVATE ${wcg_windows_libraries})
+    add_test(NAME cpu_topology COMMAND cpu_topology_test)
+    set_tests_properties(cpu_topology PROPERTIES TIMEOUT 30)
+
+    add_executable(config_parsing_test tests/config_parsing.cpp)
+    target_link_libraries(config_parsing_test PRIVATE ${wcg_windows_libraries})
+    add_test(NAME config_parsing COMMAND config_parsing_test)
+    set_tests_properties(config_parsing PROPERTIES TIMEOUT 30)
+
+    if (MINGW)
+        # Link the runtime statically, like the main binary. Otherwise a test loads whichever
+        # libstdc++-6.dll comes first on PATH (Git for Windows ships an incompatible one).
+        foreach(wcg_test affinity_lifecycle_test session_local_autoheal_test cpu_topology_test config_parsing_test)
+            target_link_options(${wcg_test} PRIVATE -static -static-libgcc -static-libstdc++)
+        endforeach()
+    endif()
 endif()

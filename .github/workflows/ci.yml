@@ -1,0 +1,71 @@
+name: CI
+
+# Builds and tests every push to main and every pull request. This workflow has read-only
+# access and no secrets; signing and publishing live in release.yml.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Configure and build (MSVC static x64)
+        shell: pwsh
+        run: |
+          cmake -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Release build
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          $exe = "build\Release\WinCompositorGuard.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--help" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--help exited with $($p.ExitCode)" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--dump-topology" -NoNewWindow -Wait -PassThru -RedirectStandardOutput topology.txt
+          if ($p.ExitCode -ne 0) { throw "--dump-topology exited with $($p.ExitCode)" }
+          Get-Content topology.txt
+          if (-not (Select-String -Path topology.txt -Pattern "DWM lane" -Quiet)) { throw "--dump-topology printed no lane" }
+
+      # Hosted runners are elevated, so this runs the real daemon: start it, check that it keeps a
+      # crash journal, then stop it through --uninstall and check that nothing is left behind.
+      - name: Smoke test daemon lifecycle
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = (Resolve-Path build\Release\WinCompositorGuard.exe).Path
+          $installDir = Join-Path $env:ProgramFiles "WinCompositorGuard"
+          $journal = Join-Path $installDir "owned-state.journal"
+          $daemon = Start-Process -FilePath $exe -ArgumentList "--silent" -PassThru
+          try {
+            Start-Sleep -Seconds 8
+            if ($daemon.HasExited) { throw "The daemon exited early with code $($daemon.ExitCode)" }
+            if (-not (Test-Path $journal)) { throw "The running daemon keeps no crash journal" }
+            Get-Content $journal
+            $uninstall = Start-Process -FilePath $exe -ArgumentList "--uninstall" -NoNewWindow -Wait -PassThru
+            if ($uninstall.ExitCode -ne 0) { throw "--uninstall exited with $($uninstall.ExitCode)" }
+            if (-not $daemon.WaitForExit(15000)) { throw "The daemon is still running after --uninstall" }
+            if ($daemon.ExitCode -ne 0) { throw "The daemon exited with code $($daemon.ExitCode)" }
+            if (Test-Path $installDir) { throw "--uninstall left $installDir behind" }
+          } finally {
+            if (-not $daemon.HasExited) { $daemon.Kill() }
+          }
+
+      - name: Upload unsigned CI build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WinCompositorGuard-x64-ci-unsigned
+          path: build/Release/WinCompositorGuard.exe
