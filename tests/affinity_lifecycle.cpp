@@ -829,6 +829,301 @@ void test_starvation_relief() {
     DeleteFileW(path.c_str());
 }
 
+// The production scanner, limited to disposable children that go under another name. Only these
+// ever reach the engine, so the real worker loop can run here.
+struct ChildScanner {
+    NtScanner scanner;
+    std::mutex mu;
+    std::unordered_map<uint32_t, std::wstring> names;
+    std::atomic<int> scans{0}, checks{0}, failedChecks{0};
+
+    void add(const Child& child, const wchar_t* name) {
+        std::lock_guard<std::mutex> lk(mu);
+        names[child.pid] = name;
+    }
+    bool keep(ProcSample& sample) {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = names.find(sample.pid);
+        if (it == names.end()) return false;
+        sample.lowerName = it->second;
+        return true;
+    }
+    ProcessSamples snapshot() {
+        auto all = scanner.snapshot();
+        std::erase_if(all, [&](auto& entry) { return !keep(entry.second); });
+        ++scans;
+        return all;
+    }
+    bool new_processes(std::vector<ProcSample>& started) {
+        const bool worked = scanner.new_processes(started);
+        std::erase_if(started, [&](auto& sample) { return !keep(sample); });
+        ++checks;
+        if (!worked) ++failedChecks;
+        return worked;
+    }
+};
+
+LONG WINAPI query_without_names(ULONG kind, PVOID data, ULONG size, PULONG needed) {
+    static const auto real = reinterpret_cast<PFN_NtQuerySystemInformation>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+    return kind == 252 ? static_cast<LONG>(0xC0000003U) : real(kind, data, size, needed);
+}
+
+// Reports success, but the data is not a process list.
+template <int Kind>
+LONG WINAPI query_with_bad_names(ULONG kind, PVOID data, ULONG size, PULONG needed) {
+    if (kind != 252) return query_without_names(kind, data, size, needed);
+    *needed = Kind == 3 ? size + 4096 : 4096;
+    std::memset(data, Kind == 0 ? 0xff : 0, 4096);
+    auto* entry = static_cast<WCG_SYSTEM_BASIC_PROCESS_INFORMATION*>(data);
+    if (Kind >= 2) { // this process under another name, or with a name outside of the answer
+        entry->UniqueProcessId = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
+        entry->SequenceNumber = 7;
+        entry->ImageName.Length = 8;
+        entry->ImageName.Buffer = reinterpret_cast<PWSTR>(static_cast<uint8_t*>(data) + (Kind == 2 ? 48 : 1 << 24));
+    }
+    return 0;
+}
+
+bool class_becomes(const Child& child, DWORD expected, DWORD budgetMs) {
+    for (const ULONGLONG end = GetTickCount64() + budgetMs; GetTickCount64() < end; Sleep(5)) {
+        if (GetPriorityClass(child.handle()) == expected) return true;
+    }
+    return GetPriorityClass(child.handle()) == expected;
+}
+
+void test_new_process_list() {
+    std::vector<ProcSample> started;
+    NtScanner real;
+    if (real.new_processes(started)) {
+        check(started.empty(), "the first names-only query reported old processes as new");
+        Child first(L"idle"), second(L"idle");
+        check(real.new_processes(started), "a second names-only query failed");
+        std::vector<ProcSample> mine;
+        for (const auto& s : started) if (s.pid == first.pid || s.pid == second.pid) mine.push_back(s);
+        check(mine.size() == 2 && mine[0].pid == first.pid, "new processes are missing or out of order");
+        const auto full = sample_for(first.pid);
+        check(mine[0].creationTime == full.creationTime && mine[0].parentPid == full.parentPid &&
+              mine[0].lowerName == full.lowerName, "the names-only query disagrees with the full scan");
+        check(real.new_processes(started) &&
+              std::none_of(started.begin(), started.end(), [&](const auto& s) { return s.pid == first.pid; }),
+              "a process was reported as new twice");
+    } else {
+        std::cerr << "This Windows has no names-only process query; only the fallback is tested.\n";
+    }
+    for (const auto query : {&query_without_names, &query_with_bad_names<0>, &query_with_bad_names<1>,
+                             &query_with_bad_names<2>, &query_with_bad_names<3>, &query_with_bad_names<4>}) {
+        NtScanner broken;
+        broken.set_query_for_test(query);
+        for (int i = 0; i < 2; ++i) {
+            Child child(L"idle");
+            check(!broken.new_processes(started) && started.empty(), "a broken names-only answer was trusted");
+        }
+    }
+}
+
+// Identity rules act on first sight; rules that compare two scans still wait for the second.
+void test_first_sight(const TestMasks& masks) {
+    auto cfg = test_config();
+    cfg.throttleCompilers = true;
+    cfg.neutralizeRunawayPrio15 = true;
+    cfg.runawayTicksBeforeDemote = 1;
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create first-sight shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+    Child compiler(L"idle"), heavy(L"idle");
+    const DWORD baseline = GetPriorityClass(compiler.handle());
+    if (baseline == IDLE_PRIORITY_CLASS) return;
+    set_mask(compiler, masks.baseline());
+    set_mask(heavy, masks.baseline());
+    check(SetThreadPriority(heavy.primary_thread(), THREAD_PRIORITY_TIME_CRITICAL), "raise the disposable thread");
+    Samples first{{compiler.pid, compiler_sample(compiler, false)}, {heavy.pid, sample_for(heavy.pid)}};
+    for (auto& [tid, thread] : first.at(heavy.pid).threads) thread.priority = 15;
+    first.at(heavy.pid).totalTime100ns = 1'000'000'000;
+    const auto summary = engine.step({}, first, 1.0);
+    check(GetPriorityClass(compiler.handle()) == IDLE_PRIORITY_CLASS &&
+          read_mask(compiler.handle()) == masks.oneWorkloadCpu, "a compiler in the first scan was not governed");
+    check(read_mask(heavy.handle()) == masks.baseline() && summary.hotRunaways.empty() &&
+          GetThreadPriority(heavy.primary_thread()) == THREAD_PRIORITY_TIME_CRITICAL,
+          "a rule that compares two scans acted on the first one");
+    engine.step(first, first, 1.0);
+    check(read_mask(heavy.handle()) == masks.oneWorkloadCpu, "a heavy process was not confined by the second scan");
+    check(engine.set_paused(true), "pause after first-sight rules");
+    check(GetPriorityClass(compiler.handle()) == baseline && read_mask(compiler.handle()) == masks.baseline(),
+          "pause did not undo first-sight rules");
+}
+
+void test_govern_new(const TestMasks& masks) {
+    Child tool(L"idle"), shell(L"idle"), nested(L"idle"), compiler(L"idle"), other(L"idle");
+    const DWORD baseline = GetPriorityClass(compiler.handle());
+    if (baseline == IDLE_PRIORITY_CLASS) return;
+    const auto class_of = [](const Child& child) { return GetPriorityClass(child.handle()); };
+    wchar_t tempDir[MAX_PATH]{};
+    check(GetTempPathW(MAX_PATH, tempDir) != 0, "locate the temporary directory");
+    const std::wstring path = std::wstring(tempDir) + L"wcg-new-test-" +
+        std::to_wstring(GetCurrentProcessId()) + L".journal";
+    auto cfg = test_config();
+    cfg.throttleCompilers = true;
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create new-process shutdown event");
+    set_mask(compiler, masks.baseline());
+    const std::vector<ProcSample> started{compiler_sample(compiler, false)};
+    const auto untouched = [&] { return class_of(compiler) == baseline && read_mask(compiler.handle()) == masks.baseline(); };
+    {
+        StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+        engine.set_journal_path(path);
+
+        cfg.monitorOnly = true;
+        engine.govern_new(started, {});
+        check(untouched(), "monitor-only mode changed a new process");
+        cfg.monitorOnly = false;
+        cfg.excludedProcs.insert(L"cl.exe");
+        engine.govern_new(started, {});
+        check(untouched(), "an excluded new process was changed");
+        cfg.excludedProcs.clear();
+        check(engine.set_paused(true), "pause before a new process");
+        engine.govern_new(started, {});
+        check(untouched(), "a paused guard changed a new process");
+        check(engine.set_paused(false), "resume before a new process");
+        SetEvent(shutdown.get());
+        engine.govern_new(started, {});
+        check(untouched(), "a guard that is stopping changed a new process");
+        ResetEvent(shutdown.get());
+        auto reused = started;
+        reused[0].creationTime += 1;
+        engine.govern_new(reused, {});
+        check(untouched(), "a reused PID was changed");
+        cfg.throttleCompilers = false;
+        engine.govern_new(started, {});
+        check(class_of(compiler) == baseline, "throttle_compilers = 0 was ignored for a new process");
+        cfg.throttleCompilers = true;
+        check(engine.set_paused(true) && engine.set_paused(false), "release the new process again");
+
+        const std::string empty = read_file(path);
+        engine.govern_new(started, {});
+        check(class_of(compiler) == IDLE_PRIORITY_CLASS && read_mask(compiler.handle()) == masks.oneWorkloadCpu,
+              "a new compiler was not governed between two scans");
+        const std::string journal = read_file(path);
+        const auto id = std::to_string(compiler.pid) + ' ' + std::to_string(started[0].creationTime);
+        check(journal.rfind(empty, 0) == 0 && journal.find("C " + id) != std::string::npos &&
+              journal.find("A " + id) != std::string::npos, "a change between two scans is missing from the journal");
+        engine.govern_new(started, {});
+        check(read_file(path) == journal, "the journal grew without a change");
+
+        engine.step({}, {{compiler.pid, started[0]}}, 1.0);
+        check(recover_owned_state(path) == 2 && untouched(), "a crash after a change between two scans was not recovered");
+    }
+
+    // tool -> shell -> nested, all started since the last scan.
+    StabilityEngine engine(cfg, CpuTopology{}, true, shutdown.get());
+    check(SetPriorityClass(compiler.handle(), ABOVE_NORMAL_PRIORITY_CLASS), "raise the disposable compiler");
+    for (const Child* child : {&shell, &nested, &other}) {
+        check(SetPriorityClass(child->handle(), IDLE_PRIORITY_CLASS), "model an inherited Idle class");
+    }
+    const auto chain = [&] {
+        std::vector<ProcSample> samples{compiler_sample(tool, false, L"ninja.exe"), compiler_sample(shell, false, L"cmd.exe"),
+                                        compiler_sample(nested, false), compiler_sample(compiler, false),
+                                        compiler_sample(other, false)};
+        samples[1].parentPid = tool.pid;
+        samples[2].parentPid = shell.pid;
+        samples[3].parentPid = tool.pid;
+        return samples;
+    }();
+    engine.govern_new(chain, {});
+    check(class_of(tool) == IDLE_PRIORITY_CLASS && class_of(compiler) == IDLE_PRIORITY_CLASS, "a new build was not throttled");
+    check(class_of(shell) == lifted_compiler_class(baseline), "a new shell under a build tool stayed at Idle");
+    Samples scan;
+    for (const auto& sample : chain) {
+        auto now = compiler_sample(sample.pid == tool.pid ? tool : sample.pid == shell.pid ? shell :
+                                   sample.pid == nested.pid ? nested : sample.pid == compiler.pid ? compiler : other,
+                                   false, sample.lowerName.c_str());
+        now.parentPid = sample.parentPid;
+        scan.emplace(now.pid, std::move(now));
+    }
+    // The next scan sees the compiler for the first time, at Idle and under a throttled parent. It
+    // must keep the class it really had, not the one a child of that parent would have inherited.
+    engine.step({}, scan, 1.0);
+    check(engine.set_paused(true), "pause a new build");
+    check(class_of(tool) == baseline && class_of(nested) == lifted_compiler_class(baseline),
+          "pause did not restore a build that was found between two scans");
+    check(class_of(compiler) == ABOVE_NORMAL_PRIORITY_CLASS, "the next scan replaced the original class of a compiler");
+    check(class_of(other) == IDLE_PRIORITY_CLASS, "an Idle process of somebody else was changed");
+    DeleteFileW(path.c_str());
+}
+
+// While other work starves the build, a new compiler is confined at once but throttled later.
+void test_new_compiler_in_starved_build(const TestMasks& masks) {
+    Child starved(L"idle"), fresh(L"idle");
+    const DWORD baseline = GetPriorityClass(starved.handle());
+    if (baseline != NORMAL_PRIORITY_CLASS && baseline != BELOW_NORMAL_PRIORITY_CLASS) return;
+    set_mask(fresh, masks.baseline());
+    auto cfg = test_config();
+    cfg.throttleCompilers = true;
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create starved-build shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+    Samples scan{{starved.pid, compiler_sample(starved, true)}};
+    engine.step({}, scan, 1.0);
+    scan = {{starved.pid, compiler_sample(starved, true)}};
+    engine.step(scan, scan, 1.0);
+    check(GetPriorityClass(starved.handle()) == baseline, "a starved compiler was not lifted");
+
+    engine.govern_new({compiler_sample(fresh, false)}, scan);
+    auto next = scan;
+    next.emplace(fresh.pid, compiler_sample(fresh, false));
+    engine.step(scan, next, 1.0);
+    check(read_mask(fresh.handle()) == masks.oneWorkloadCpu, "a new compiler in a starved build was not confined");
+    check(GetPriorityClass(fresh.handle()) == baseline, "a new compiler in a starved build was throttled at first sight");
+    engine.step(next, next, 1.0);
+    check(GetPriorityClass(fresh.handle()) == IDLE_PRIORITY_CLASS, "the second scan did not throttle the compiler");
+    check(engine.set_paused(true), "pause a starved build");
+    check(GetPriorityClass(fresh.handle()) == baseline, "pause did not restore a starved build");
+}
+
+// The real worker loop, with and without a usable names-only query.
+void test_guard_worker() {
+    std::vector<ProcSample> probe;
+    const bool haveNames = NtScanner().new_processes(probe);
+    for (const bool namesWork : {true, false}) {
+        if (namesWork && !haveNames) continue;
+        Child already(L"idle");
+        const DWORD baseline = GetPriorityClass(already.handle());
+        if (baseline == IDLE_PRIORITY_CLASS) return;
+        auto cfg = test_config();
+        cfg.throttleCompilers = true;
+        cfg.isolateInteractiveCore = false;
+        ChildScanner scanner;
+        if (!namesWork) scanner.scanner.set_query_for_test(&query_without_names);
+        scanner.add(already, L"cl.exe");
+        UniqueHandle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        check(!!stop, "create worker stop event");
+        StabilityEngine engine(cfg, CpuTopology{}, true);
+        // Between scans this far apart, only the names-only check can find a new process in time.
+        const int pollMs = namesWork ? 60000 : 700;
+        std::jthread worker([&] { run_guard_worker(scanner, engine, stop.get(), pollMs); });
+        struct StopWorker { HANDLE stop; ~StopWorker() { SetEvent(stop); } } stopWorker{stop.get()};
+        check(class_becomes(already, IDLE_PRIORITY_CLASS, waitMs), "a running compiler was not governed by the first scan");
+        Child late(L"idle");
+        scanner.add(late, L"cl.exe");
+        check(class_becomes(late, IDLE_PRIORITY_CLASS, waitMs), "a new compiler was not governed by the worker");
+        if (namesWork) check(scanner.scans == 1, "the names-only check did not find the new compiler");
+        else check(scanner.failedChecks <= scanner.scans + 1, "a missing names-only query is retried too often");
+
+        check(engine.set_paused(true), "pause the worker");
+        check(GetPriorityClass(already.handle()) == baseline && GetPriorityClass(late.handle()) == baseline,
+              "pause did not restore what the worker changed");
+        Child whilePaused(L"idle");
+        scanner.add(whilePaused, L"cl.exe");
+        for (const int seen = scanner.checks + scanner.scans; scanner.checks + scanner.scans < seen + 3; ) Sleep(10);
+        check(GetPriorityClass(whilePaused.handle()) == baseline && GetPriorityClass(late.handle()) == baseline,
+              "the worker changed a process after a pause");
+        const auto asked = GetTickCount64();
+        SetEvent(stop.get());
+        worker.join();
+        check(GetTickCount64() - asked < waitMs, "the worker did not stop promptly");
+    }
+}
+
 std::wstring wide_arg(const std::string& value) {
     return {value.begin(), value.end()};
 }
@@ -1032,6 +1327,8 @@ int main(int argc, char** argv) {
         test_compiler_throttle();
         test_starvation_relief();
         test_runaway_thread();
+        test_new_process_list();
+        test_guard_worker();
 
         auto available = read_mask(GetCurrentProcess());
         const auto first = available & -available;
@@ -1046,6 +1343,9 @@ int main(int argc, char** argv) {
         const TestMasks masks{first, second, third};
         test_shutdown_step(masks);
         test_affinity(masks);
+        test_first_sight(masks);
+        test_govern_new(masks);
+        test_new_compiler_in_starved_build(masks);
         test_inherited_affinity(masks);
         test_refused_affinity_restore(masks);
         test_failed_shutdown(masks);

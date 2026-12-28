@@ -191,6 +191,15 @@ struct WCG_SYSTEM_PROCESS_INFORMATION {
     LARGE_INTEGER OtherTransferCount;
     WCG_SYSTEM_THREAD_INFORMATION Threads[1];
 };
+
+// SystemBasicProcessInformation (class 252, Windows 11 24H2 and later, undocumented)
+struct WCG_SYSTEM_BASIC_PROCESS_INFORMATION {
+    ULONG NextEntryOffset;
+    HANDLE UniqueProcessId;
+    HANDLE InheritedFromUniqueProcessId;
+    ULONGLONG SequenceNumber; // never reused before a reboot, unlike the PID
+    UNICODE_STRING ImageName;
+};
 #pragma pack(pop)
 
 // ---------------------------------------------------------------------------
@@ -1557,9 +1566,95 @@ public:
         return out;
     }
 
+    // Processes started since the last call, oldest first, with identity and base priority only.
+    // The first call just remembers what is running. This names-only query costs a fraction of a
+    // full snapshot, but it is undocumented and older Windows versions lack it, so every answer is
+    // checked. False means it cannot be used now: the full scan then finds new processes alone.
+    bool new_processes(std::vector<ProcSample>& started) {
+        started.clear();
+        FILETIME asked{};
+        GetSystemTimePreciseAsFileTime(&asked);
+        std::vector<const WCG_SYSTEM_BASIC_PROCESS_INFORMATION*> entries;
+        if (!query_names(entries)) {
+            seen_.clear();
+            return false;
+        }
+        std::vector<uint64_t> running;
+        running.reserve(entries.size());
+        for (const auto* entry : entries) {
+            running.push_back(entry->SequenceNumber);
+            if (seen_.empty() || std::binary_search(seen_.begin(), seen_.end(), entry->SequenceNumber)) continue;
+            ProcSample ps{};
+            ps.pid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(entry->UniqueProcessId));
+            UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ps.pid), CloseHandle);
+            FILETIME created{}, exited{}, kernel{}, user{};
+            if (!process || !GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) continue;
+            // Younger than the question: the PID already belongs to another process than the name.
+            if (CompareFileTime(&created, &asked) > 0) continue;
+            ps.creationTime = (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+            ps.parentPid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(entry->InheritedFromUniqueProcessId));
+            ps.name.assign(entry->ImageName.Buffer, entry->ImageName.Length / sizeof(wchar_t));
+            ps.lowerName = to_lower(ps.name);
+            switch (GetPriorityClass(process.get())) {
+                case IDLE_PRIORITY_CLASS:         ps.basePriority = 4; break;
+                case BELOW_NORMAL_PRIORITY_CLASS: ps.basePriority = 6; break;
+                default:                          ps.basePriority = 8; break; // or higher: no rule needs more
+            }
+            started.push_back(std::move(ps));
+        }
+        std::sort(running.begin(), running.end());
+        seen_ = std::move(running);
+        std::sort(started.begin(), started.end(), [](const ProcSample& a, const ProcSample& b) {
+            return a.creationTime < b.creationTime;
+        });
+        return true;
+    }
+
+#ifdef WCG_AFFINITY_LIFECYCLE_TEST
+    void set_query_for_test(PFN_NtQuerySystemInformation query) { fnQuery_ = query; }
+#endif
+
 private:
+    // True only for a well-formed list that names this very process correctly.
+    bool query_names(std::vector<const WCG_SYSTEM_BASIC_PROCESS_INFORMATION*>& entries) {
+        using Entry = WCG_SYSTEM_BASIC_PROCESS_INFORMATION;
+        if (!fnQuery_) return false;
+        ULONG size = 0;
+        LONG st = 0;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            st = fnQuery_(252, namesBuf_.data(), static_cast<ULONG>(namesBuf_.size()), &size);
+            if (static_cast<uint32_t>(st) != 0xC0000004U || size > 64 * 1024 * 1024) break;
+            namesBuf_.resize(size + 16 * 1024);
+        }
+        if (st != 0 || size > namesBuf_.size()) return false;
+
+        const uint8_t* begin = namesBuf_.data();
+        bool foundSelf = false;
+        for (size_t off = 0;;) {
+            if (off + sizeof(Entry) > size) return false;
+            const auto* entry = reinterpret_cast<const Entry*>(begin + off);
+            const auto& image = entry->ImageName;
+            const auto* text = reinterpret_cast<const uint8_t*>(image.Buffer);
+            if (image.Length > 0) {
+                if (image.Length % sizeof(wchar_t) != 0 || text < begin || text > begin + size ||
+                    image.Length > static_cast<size_t>(begin + size - text)) return false;
+                if (reinterpret_cast<uintptr_t>(entry->UniqueProcessId) == GetCurrentProcessId()) {
+                    foundSelf = entry->SequenceNumber != 0 && selfName_.size() == image.Length / sizeof(wchar_t) &&
+                        _wcsnicmp(image.Buffer, selfName_.c_str(), selfName_.size()) == 0;
+                }
+                entries.push_back(entry);
+            }
+            if (entry->NextEntryOffset == 0) return foundSelf;
+            if (entry->NextEntryOffset < sizeof(Entry) || entry->NextEntryOffset % alignof(Entry) != 0) return false;
+            off += entry->NextEntryOffset;
+        }
+    }
+
     PFN_NtQuerySystemInformation fnQuery_ = nullptr;
     std::vector<uint8_t> buf_;
+    std::vector<uint8_t> namesBuf_ = std::vector<uint8_t>(64 * 1024);
+    std::vector<uint64_t> seen_; // sorted sequence numbers from the last names-only query
+    const std::wstring selfName_ = std::filesystem::path(get_self_exe_path()).filename().wstring();
 };
 
 struct DwmProcess {
@@ -1942,6 +2037,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         TickSummary sum{};
         if (dtSec <= 0.05 || shutdown_pending()) return sum;
+        startedSinceScan_.clear(); // whatever is still running is in this snapshot
 
         DWORD fgPid = 0;
         if (HWND fg = GetForegroundWindow()) {
@@ -2023,7 +2119,11 @@ public:
             alivePids.insert(pid);
             for (const auto& [tid, thread] : p2.threads) aliveTids.insert(tid);
             auto it1 = prev.find(pid);
-            if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) continue;
+            if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) {
+                // First seen: no CPU use to compare yet, but its name is enough for some rules.
+                apply_rules(p2, fgPid, std::nullopt);
+                continue;
+            }
             const auto& p1 = it1->second;
 
             double procCorePct = (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0);
@@ -2036,7 +2136,6 @@ public:
             }
 
             bool isExcluded = cfg_.excludedProcs.count(p2.lowerName) > 0;
-            bool isInteractive = cfg_.interactiveLaneProcs.count(p2.lowerName) > 0;
             bool isImmune = cfg_.runawayImmuneProcs.count(p2.lowerName) > 0;
 
             // Track runaway time-critical threads. Priority 15 is a stuck TimeCritical thread in an
@@ -2073,57 +2172,7 @@ public:
                 }
             }
 
-            if (cfg_.monitorOnly || cfg_.paused.load() || isExcluded) continue;
-            if (accessDeniedPids_.count(pid)) continue;
-
-            // 1. WDDM GPU Priority Shield
-            if (cfg_.enforceGpuPriorities && fnSetGpuPrio_) {
-                if (p2.lowerName == L"dwm.exe") {
-                    ensure_gpu_priority(pid, p2, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME);
-                } else if (cfg_.lowGpuPrioProcs.count(p2.lowerName)) {
-                    if (pid != fgPid) {
-                        ensure_gpu_priority(pid, p2, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL);
-                    } else {
-                        // Focused again: hand back the class it had before we lowered it.
-                        auto git = gpuPrioApplied_.find(pid);
-                        if (git != gpuPrioApplied_.end() &&
-                            git->second.applied == (int)D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) {
-                            ensure_gpu_priority(pid, p2,
-                                static_cast<D3DKMT_SCHEDULINGPRIORITYCLASS>(git->second.original));
-                        }
-                    }
-                }
-            }
-
-            // 2. Dynamic Core Lane Isolation (no hardcoded game list needed)
-            if (cfg_.isolateInteractiveCore && topo_.workloadLaneMask != topo_.fullMask) {
-                if (p2.lowerName == L"dwm.exe") {
-                    apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
-                    disable_power_throttling(pid, p2);
-                } else if (!isInteractive && !isImmune) {
-                    bool isHeavy = (procCorePct >= cfg_.autoIsolateCpuPct) ||
-                                   (privMb >= cfg_.autoIsolatePrivMb) ||
-                                   (cfg_.compilerThrottleProcs.count(p2.lowerName) > 0) ||
-                                   (cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0);
-                    if (isHeavy) {
-                        apply_affinity(pid, p2, topo_.workloadLaneMask, /*isInteractive=*/false);
-                    }
-                }
-            }
-
-            // 3. Shell & Global Input Hook Anti-Demotion Shield
-            if (cfg_.protectShellAndHooks && cfg_.hookProtectedProcs.count(p2.lowerName)) {
-                if (p2.basePriority < 8) {
-                    restore_normal_priority(pid, p2.name, p2.basePriority);
-                }
-            }
-
-            // 4. Background Compiler Governor
-            if (cfg_.throttleCompilers && cfg_.compilerThrottleProcs.count(p2.lowerName)) {
-                if (p2.basePriority > 4 && !is_lifted_compiler(pid, p2)) {
-                    throttle_compiler(pid, p2);
-                }
-            }
+            apply_rules(p2, fgPid, procCorePct >= cfg_.autoIsolateCpuPct || privMb >= cfg_.autoIsolatePrivMb);
         }
         if (!cfg_.monitorOnly && !cfg_.paused.load()) relieve_starved_compilers(prev, cur, dtSec);
 
@@ -2179,6 +2228,31 @@ public:
 
         write_journal_unlocked();
         return sum;
+    }
+
+    // Between two scans: applies the rules that need only a name to processes started since
+    // `lastScan`, so a compiler does not run ungoverned until the next scan. Call it on the thread
+    // that scans, or step() could drop what was taken into ownership after its snapshot.
+    void govern_new(const std::vector<ProcSample>& started, const ProcessSamples& lastScan) {
+        if (started.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cfg_.monitorOnly || cfg_.paused.load() || shutdown_pending()) return;
+        DWORD fgPid = 0;
+        if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
+
+        const bool journalWasCurrent = !journalDirty_;
+        std::ostringstream records;
+        for (const auto& child : started) {
+            const auto scanned = lastScan.find(child.pid);
+            if (scanned != lastScan.end() && scanned->second.creationTime == child.creationTime) continue;
+            startedSinceScan_[child.pid] = child;
+            adopt_inherited_state(child, lastScan, lastScan);
+            apply_rules(child, fgPid, std::nullopt);
+            write_process_records(records, child.pid);
+        }
+        // Adding the new records is enough for recovery. The next scan that drops something
+        // rewrites the file, so a storm of compilers does not rewrite it ten times a second.
+        if (journalWasCurrent && journalDirty_ && append_journal(records.str())) journalDirty_ = false;
     }
 
     void set_heal_toast_hwnd(HWND hwnd) {
@@ -2472,6 +2546,7 @@ private:
             if (SetPriorityClass(process.get(), owned.originalClass)) reset_power_throttling(process.get());
         }
         throttledCompilers_.clear();
+        starvedBuildTicks_ = 0;
     }
 
     void restore_power_throttling_unlocked() {
@@ -2491,6 +2566,70 @@ private:
         return static_cast<int>(D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL);
     }
 
+    // The rules for one process. They need nothing but its identity, except that `isHeavy` comes
+    // from comparing two scans: it is empty for a process that is seen for the first time.
+    void apply_rules(const ProcSample& p2, DWORD fgPid, std::optional<bool> isHeavy) {
+        const uint32_t pid = p2.pid;
+        if (cfg_.monitorOnly || cfg_.paused.load() || cfg_.excludedProcs.count(p2.lowerName)) return;
+        if (accessDeniedPids_.count(pid)) return;
+
+        // 1. WDDM GPU Priority Shield
+        if (cfg_.enforceGpuPriorities && fnSetGpuPrio_) {
+            if (p2.lowerName == L"dwm.exe") {
+                ensure_gpu_priority(pid, p2, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME);
+            } else if (cfg_.lowGpuPrioProcs.count(p2.lowerName)) {
+                if (pid != fgPid) {
+                    ensure_gpu_priority(pid, p2, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL);
+                } else {
+                    // Focused again: hand back the class it had before we lowered it.
+                    auto git = gpuPrioApplied_.find(pid);
+                    if (git != gpuPrioApplied_.end() &&
+                        git->second.applied == (int)D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL) {
+                        ensure_gpu_priority(pid, p2,
+                            static_cast<D3DKMT_SCHEDULINGPRIORITYCLASS>(git->second.original));
+                    }
+                }
+            }
+        }
+
+        // 2. Dynamic Core Lane Isolation (no hardcoded game list needed)
+        if (cfg_.isolateInteractiveCore && topo_.workloadLaneMask != topo_.fullMask) {
+            if (p2.lowerName == L"dwm.exe") {
+                apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
+                disable_power_throttling(pid, p2);
+            } else if (!cfg_.interactiveLaneProcs.count(p2.lowerName) &&
+                       !cfg_.runawayImmuneProcs.count(p2.lowerName)) {
+                if (isHeavy.value_or(false) || cfg_.compilerThrottleProcs.count(p2.lowerName) > 0 ||
+                    cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0) {
+                    apply_affinity(pid, p2, topo_.workloadLaneMask, /*isInteractive=*/false);
+                }
+            }
+        }
+
+        // 3. Shell & Global Input Hook Anti-Demotion Shield
+        if (cfg_.protectShellAndHooks && cfg_.hookProtectedProcs.count(p2.lowerName)) {
+            if (p2.basePriority < 8) {
+                restore_normal_priority(pid, p2.name, p2.basePriority);
+            }
+        }
+
+        // 4. Background Compiler Governor
+        if (cfg_.throttleCompilers && cfg_.compilerThrottleProcs.count(p2.lowerName)) {
+            // While other work starves the build, a new compiler is throttled by its second scan only.
+            // Frozen in the middle of starting up, it can block every other compiler that starts.
+            const bool wait = !isHeavy && starvedBuildTicks_ > 0;
+            if (p2.basePriority > 4 && !wait && !is_lifted_compiler(pid, p2)) {
+                throttle_compiler(pid, p2);
+            }
+        }
+    }
+
+    const ProcSample* find_running(uint32_t pid, const ProcessSamples& cur) const {
+        if (const auto it = startedSinceScan_.find(pid); it != startedSinceScan_.end()) return &it->second;
+        const auto it = cur.find(pid);
+        return it != cur.end() ? &it->second : nullptr;
+    }
+
     // The throttled compiler whose Idle class the child inherited, if any. Processes in between
     // (ninja -> cmd -> cl) only count when they are new as well: an older one has been put back to
     // normal, so an Idle child of it was started that way on purpose.
@@ -2499,24 +2638,23 @@ private:
         const ProcSample& child, const ProcessSamples& prev, const ProcessSamples& cur) const {
         const ProcSample* below = &child;
         for (int depth = 0; depth < 4; ++depth) {
-            const auto above = cur.find(below->parentPid);
+            const auto* above = find_running(below->parentPid, cur);
             // A parent younger than its child is a reused PID.
-            if (above == cur.end() || above->second.creationTime > below->creationTime ||
-                &above->second == below) return nullptr;
-            const auto owner = throttledCompilers_.find(above->first);
+            if (!above || above->creationTime > below->creationTime || above->pid == below->pid) return nullptr;
+            const auto owner = throttledCompilers_.find(above->pid);
             if (owner != throttledCompilers_.end() &&
-                owner->second.creationTime == above->second.creationTime) return &owner->second;
-            const auto before = prev.find(above->first);
-            if (before != prev.end() && before->second.creationTime == above->second.creationTime) return nullptr;
-            below = &above->second;
+                owner->second.creationTime == above->creationTime) return &owner->second;
+            const auto before = prev.find(above->pid);
+            if (before != prev.end() && before->second.creationTime == above->creationTime) return nullptr;
+            below = above;
         }
         return nullptr;
     }
 
-    // Called once for each process when it is first seen.
+    // Called for each process that is not in `prev`: between two scans, and again by the next scan.
     void adopt_inherited_state(const ProcSample& child, const ProcessSamples& prev, const ProcessSamples& cur) {
         if (!child.parentPid || child.parentPid == child.pid) return;
-        const auto parentAlive = cur.find(child.parentPid);
+        const auto* parentAlive = find_running(child.parentPid, cur);
         const bool exempt = cfg_.excludedProcs.count(child.lowerName) > 0 ||
                             cfg_.interactiveLaneProcs.count(child.lowerName) > 0 ||
                             cfg_.runawayImmuneProcs.count(child.lowerName) > 0;
@@ -2530,7 +2668,7 @@ private:
         } else if (auto retired = retiredAffinity_.find(child.parentPid);
                    retired != retiredAffinity_.end() && retired->second.creationTime <= child.creationTime &&
                    // The PID must not already belong to a different, newer process.
-                   (parentAlive == cur.end() || parentAlive->second.creationTime == retired->second.creationTime)) {
+                   (!parentAlive || parentAlive->creationTime == retired->second.creationTime)) {
             parentOriginal = retired->second.original;
             parentApplied = retired->second.applied;
         }
@@ -2563,7 +2701,10 @@ private:
         }
 
         // Idle priority class handed down by a compiler driver we throttled (cargo run, ninja test, ...).
-        const auto* throttled = child.basePriority <= 4 && !accessDeniedPids_.count(child.pid)
+        // One that is owned already was throttled between two scans and has its own original class.
+        const auto known = throttledCompilers_.find(child.pid);
+        const bool owned = known != throttledCompilers_.end() && known->second.creationTime == child.creationTime;
+        const auto* throttled = child.basePriority <= 4 && !owned && !accessDeniedPids_.count(child.pid)
             ? find_throttled_ancestor(child, prev, cur) : nullptr;
         if (throttled) {
             UniqueHandle process(open_proc_cached(child.pid, PROCESS_SET_INFORMATION |
@@ -2589,6 +2730,44 @@ private:
         }
     }
 
+    struct OwnedAffinity;
+    struct OwnedGpuPriority;
+    static void write_record(std::ostream& out, uint32_t pid, const OwnedAffinity& owned) {
+        out << "A " << pid << ' ' << owned.creationTime << ' '
+            << static_cast<uint64_t>(owned.original) << ' ' << static_cast<uint64_t>(owned.applied) << "\n";
+    }
+    static void write_record(std::ostream& out, uint32_t pid, const OwnedGpuPriority& owned) {
+        out << "G " << pid << ' ' << owned.creationTime << ' ' << owned.original << ' ' << owned.applied << "\n";
+    }
+    static void write_record(std::ostream& out, uint32_t pid, const OwnedThrottle& owned) {
+        out << "C " << pid << ' ' << owned.creationTime << ' ' << owned.originalClass << "\n";
+    }
+    static void write_record(std::ostream& out, uint32_t pid, uint64_t powerThrottleCreationTime) {
+        out << "P " << pid << ' ' << powerThrottleCreationTime << "\n";
+    }
+
+    void write_process_records(std::ostream& out, uint32_t pid) const {
+        const auto write = [&](const auto& ownedByPid) {
+            if (const auto it = ownedByPid.find(pid); it != ownedByPid.end()) write_record(out, pid, it->second);
+        };
+        write(affinityApplied_);
+        write(gpuPrioApplied_);
+        write(throttledCompilers_);
+        write(powerThrottleDisabledPids_);
+    }
+
+    // Never creates the file: without its header, recovery would throw the records away.
+    bool append_journal(const std::string& records) const {
+        if (journalPath_.empty()) return true;
+        UniqueHandle file(CreateFileW(journalPath_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr),
+                          [](HANDLE h) { return h == INVALID_HANDLE_VALUE ? TRUE : CloseHandle(h); });
+        DWORD written = 0;
+        return file.get() != INVALID_HANDLE_VALUE &&
+            WriteFile(file.get(), records.data(), static_cast<DWORD>(records.size()), &written, nullptr) &&
+            written == records.size();
+    }
+
     void write_journal_unlocked() {
         if (!journalDirty_) return;
         journalDirty_ = false;
@@ -2597,22 +2776,13 @@ private:
         // after an unclean exit is what tells the next start that recovery is complete.
         std::ostringstream out;
         out << JOURNAL_HEADER << "\n";
-        for (const auto& [pid, owned] : affinityApplied_) {
-            out << "A " << pid << ' ' << owned.creationTime << ' '
-                << static_cast<uint64_t>(owned.original) << ' ' << static_cast<uint64_t>(owned.applied) << "\n";
-        }
-        for (const auto& [pid, owned] : gpuPrioApplied_) {
-            out << "G " << pid << ' ' << owned.creationTime << ' ' << owned.original << ' ' << owned.applied << "\n";
-        }
+        for (const auto& [pid, owned] : affinityApplied_) write_record(out, pid, owned);
+        for (const auto& [pid, owned] : gpuPrioApplied_) write_record(out, pid, owned);
         for (const auto& [tid, owned] : demotedThreads_) {
             out << "T " << tid << ' ' << owned.creationTime << ' ' << owned.original << "\n";
         }
-        for (const auto& [pid, owned] : throttledCompilers_) {
-            out << "C " << pid << ' ' << owned.creationTime << ' ' << owned.originalClass << "\n";
-        }
-        for (const auto& [pid, creationTime] : powerThrottleDisabledPids_) {
-            out << "P " << pid << ' ' << creationTime << "\n";
-        }
+        for (const auto& [pid, owned] : throttledCompilers_) write_record(out, pid, owned);
+        for (const auto& [pid, creationTime] : powerThrottleDisabledPids_) write_record(out, pid, creationTime);
         // Replace the file in one step so a crash never leaves half a journal behind.
         const std::wstring temp = journalPath_ + L".tmp";
         {
@@ -2891,6 +3061,7 @@ private:
     // class back for RELIEF_TICKS ticks. The journal is not touched: its record already holds the
     // original class, and a lifted process is recovered from the same record.
     void relieve_starved_compilers(const ProcessSamples& prev, const ProcessSamples& cur, double dtSec) {
+        if (starvedBuildTicks_ > 0) --starvedBuildTicks_;
         if (throttledCompilers_.empty()) return;
         struct Starved { uint32_t pid; OwnedThrottle* owned; };
         std::vector<Starved> starved;
@@ -2919,6 +3090,7 @@ private:
         const int laneCpus = std::popcount(static_cast<uint64_t>(confined ? topo_.workloadLaneMask : topo_.fullMask));
         const int target = std::max(1, static_cast<int>(std::ceil(laneCpus * RELIEF_LANE_SHARE)));
         if (buildCores >= target) return; // the build as a whole is moving
+        starvedBuildTicks_ = RELIEF_TICKS + 2; // long enough to reach the lift after this one
         // Oldest first: a build needs its earliest files, and finishing them frees their slots.
         std::sort(starved.begin(), starved.end(), [](const Starved& a, const Starved& b) {
             return a.owned->creationTime < b.owned->creationTime;
@@ -2995,7 +3167,9 @@ private:
     std::unordered_map<uint32_t, RetiredAffinity> retiredAffinity_;
     std::unordered_map<uint32_t, OwnedThreadPriority> demotedThreads_;
     std::unordered_map<uint32_t, OwnedThrottle> throttledCompilers_;
+    int starvedBuildTicks_ = 0; // above 0 while a recent scan has found the build starved
     std::unordered_map<uint32_t, uint64_t> powerThrottleDisabledPids_; // pid -> creation time
+    ProcessSamples startedSinceScan_; // what govern_new() has seen, so a chain of new processes can be followed
     std::wstring journalPath_;
     bool journalDirty_ = false;
     std::string restoreFailure_; // first process the last restore pass could not give its cores back
@@ -4524,6 +4698,37 @@ static DWORD run_setup(OneShot command) {
 // Entry Point (Windows GUI Subsystem: zero console flash!)
 // ---------------------------------------------------------------------------
 
+// The enforcement worker: a full scan every `pollMs`, and in between a cheap look for processes
+// that were just started. Without that look the full scan finds them, at most `pollMs` later.
+template <typename Scanner>
+static void run_guard_worker(Scanner& scanner, StabilityEngine& engine, HANDLE stop, int pollMs) {
+    constexpr double NEW_PROCESS_CHECK_MS = 100.0;
+    std::vector<ProcSample> started;
+    scanner.new_processes(started); // before the first scan, so nothing falls between the two
+    auto prevSnap = scanner.snapshot();
+    double prevTime = qpc_now_ms();
+    engine.step({}, prevSnap, pollMs / 1000.0); // protect what is already running at once
+    double nextScan = qpc_now_ms() + pollMs;
+    bool namesWork = true;
+    for (;;) {
+        const double left = std::max(0.0, nextScan - qpc_now_ms());
+        const double wait = namesWork ? std::min(left, NEW_PROCESS_CHECK_MS) : left;
+        if (WaitForSingleObject(stop, static_cast<DWORD>(std::ceil(wait))) != WAIT_TIMEOUT) return;
+        if (qpc_now_ms() < nextScan) {
+            namesWork = scanner.new_processes(started);
+            engine.govern_new(started, prevSnap);
+            continue;
+        }
+        auto curSnap = scanner.snapshot();
+        double curTime = qpc_now_ms();
+        engine.step(prevSnap, curSnap, (curTime - prevTime) / 1000.0);
+        prevSnap = std::move(curSnap);
+        prevTime = curTime;
+        nextScan = qpc_now_ms() + pollMs;
+        namesWork = true; // one more try per scan
+    }
+}
+
 // One shutdown attempt (tray Exit, setup handoff, sign-out). Returns true once everything the
 // daemon changed has been given back and the process may exit.
 static bool attempt_shutdown(StabilityEngine& engine, HANDLE request, DWORD retryBudgetMs = 3000) {
@@ -4734,18 +4939,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     compMon.start(/*lowOverhead=*/true, &engine);
 
     // Background enforcement worker thread
-    std::thread guardThread([&]() {
-        auto prevSnap = scanner.snapshot();
-        double prevTime = qpc_now_ms();
-        while (WaitForSingleObject(stopWorker.get(), cfg.pollIntervalMs) == WAIT_TIMEOUT) {
-            auto curSnap = scanner.snapshot();
-            double curTime = qpc_now_ms();
-            double dtSec = (curTime - prevTime) / 1000.0;
-            engine.step(prevSnap, curSnap, dtSec);
-            prevSnap = std::move(curSnap);
-            prevTime = curTime;
-        }
-    });
+    std::thread guardThread([&]() { run_guard_worker(scanner, engine, stopWorker.get(), cfg.pollIntervalMs); });
 
     TrayContext ctx{};
     HWND hwnd = nullptr;
