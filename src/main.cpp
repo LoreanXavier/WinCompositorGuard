@@ -3466,7 +3466,11 @@ static void attach_or_alloc_console(bool allowAlloc) {
     if (!AttachConsole(ATTACH_PARENT_PROCESS) && GetLastError() != ERROR_ACCESS_DENIED &&
         (!allowAlloc || !AllocConsole())) return;
     FILE* dummy = nullptr;
-    if (!stdoutRedirected) freopen_s(&dummy, "CONOUT$", "w", stdout);
+    if (!stdoutRedirected && freopen_s(&dummy, "CONOUT$", "w", stdout) == 0) {
+        // The CRT leaves a console stream unbuffered: every << becomes its own console write and
+        // half-drawn dashboard frames show. Buffered output appears on flush, on exit, or before std::cerr.
+        setvbuf(stdout, nullptr, _IOFBF, 65536);
+    }
     if (!stderrRedirected) freopen_s(&dummy, "CONOUT$", "w", stderr);
     enable_vt_console();
 }
@@ -3479,7 +3483,8 @@ static void print_dashboard(
     const CompositorStats& comp,
     const TickSummary& sum,
     const StabilityEngine& engine,
-    bool clearScreen) {
+    bool clearScreen,
+    bool cpuMeasured = true) {
 
     if (clearScreen) std::cout << "\x1b[2J\x1b[H";
     std::cout << "==============================================================================\n";
@@ -3510,13 +3515,17 @@ static void print_dashboard(
               << "  |  Workload: 0x" << topo.workloadLaneMask << std::dec << "\n";
 
     std::string mpoStr;
-    if (comp.totalOutputs > 1) {
+    if (!comp.valid && comp.totalOutputs == 0) {
+        mpoStr = "measuring...";
+    } else if (comp.totalOutputs > 1) {
         mpoStr = std::to_string(comp.mpoOutputs) + "/" + std::to_string(comp.totalOutputs) + " displays";
     } else {
         mpoStr = comp.mpoSupported ? "ENABLED" : "DISABLED (DWM Full Composite)";
     }
-    std::cout << "  System Load  : " << std::fixed << std::setprecision(1) << sum.totalCpuPct
-              << "% total CPU  |  MPO Overlays: " << mpoStr
+    std::cout << "  System Load  : " << std::fixed << std::setprecision(1);
+    if (cpuMeasured) std::cout << sum.totalCpuPct << "% total CPU";
+    else std::cout << "measuring...";
+    std::cout << "  |  MPO Overlays: " << mpoStr
               << "  |  MMCSS Resp: " << read_mmcss_responsiveness() << "%\n";
     if (comp.activeDisplays > 1) {
         std::cout << "  Displays     : " << comp.activeDisplays << " active (primary "
@@ -3544,12 +3553,17 @@ static void print_dashboard(
     } else {
         std::cout << "    DwmFlush()      : measuring...\n";
     }
-    std::cout << "    dwm.exe (PID " << sum.dwmPid << ") : Total=" << std::setprecision(1) << sum.dwmCpuPct
-              << "% core  |  Hot TID " << sum.dwmHotTid << "=" << sum.dwmHotTidCpuPct
-              << "% core  |  Private=" << sum.dwmPrivMb << " MB\n";
+    if (cpuMeasured) {
+        std::cout << "    dwm.exe (PID " << sum.dwmPid << ") : Total=" << std::setprecision(1) << sum.dwmCpuPct
+                  << "% core  |  Hot TID " << sum.dwmHotTid << "=" << sum.dwmHotTidCpuPct
+                  << "% core  |  Private=" << sum.dwmPrivMb << " MB\n";
+    } else {
+        std::cout << "    dwm.exe         : measuring...\n";
+    }
 
     std::cout << "\n  [RUNAWAY TIME-CRITICAL THREADS]\n";
-    if (sum.hotRunaways.empty()) std::cout << "    (none)\n";
+    if (!cpuMeasured) std::cout << "    measuring...\n";
+    else if (sum.hotRunaways.empty()) std::cout << "    (none)\n";
     else for (const auto& r : sum.hotRunaways) std::cout << "    ! " << r << "\n";
 
     std::cout << "\n  [ACTIVE PROTECTIONS]\n";
@@ -3566,6 +3580,22 @@ static void print_dashboard(
     }
     std::cout << "------------------------------------------------------------------------------\n";
     std::cout.flush();
+}
+
+// Waits one dashboard interval. Until a valid compositor probe has been drawn, also draws one as
+// soon as it arrives instead of leaving "measuring..." up for the rest of the interval.
+template <typename Probe, typename Draw>
+static void wait_dashboard_interval(int intervalMs, bool& probeDrawn, Probe probe, Draw draw) {
+    const double due = qpc_now_ms() + intervalMs;
+    while (!probeDrawn && qpc_now_ms() + 10.0 < due) {
+        Sleep(10);
+        const CompositorStats comp = probe();
+        if (!comp.valid) continue;
+        draw(comp);
+        probeDrawn = true;
+    }
+    const double left = due - qpc_now_ms();
+    if (left > 0.0) Sleep(static_cast<DWORD>(std::ceil(left)));
 }
 
 // ---------------------------------------------------------------------------
@@ -4590,14 +4620,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
 
         auto prevSnap = scanner.snapshot();
         double prevTime = qpc_now_ms();
+        // Draw at once. CPU figures and runaway detection still wait for a full interval: thread
+        // times advance in ~16 ms ticks, so a shorter first one would show made-up percentages.
+        TickSummary sum{};
+        bool cpuMeasured = false;
+        bool probeDrawn = false;
+        const auto draw = [&](const CompositorStats& comp) {
+            print_dashboard(cfg, topo, elevated, dbgPriv, comp, sum, engine, /*clearScreen=*/!onceMode, cpuMeasured);
+        };
+        if (!onceMode) draw(compMon.snapshot());
         while (!g_stop.load()) {
-            Sleep(onceMode ? 1200 : cfg.pollIntervalMs);
+            if (onceMode) Sleep(1200);
+            else wait_dashboard_interval(cfg.pollIntervalMs, probeDrawn, [&] { return compMon.snapshot(); }, draw);
             auto curSnap = scanner.snapshot();
             double curTime = qpc_now_ms();
             double dtSec = (curTime - prevTime) / 1000.0;
             auto comp = compMon.snapshot();
-            auto sum = engine.step(prevSnap, curSnap, dtSec);
-            print_dashboard(cfg, topo, elevated, dbgPriv, comp, sum, engine, /*clearScreen=*/!onceMode);
+            sum = engine.step(prevSnap, curSnap, dtSec);
+            cpuMeasured = true;
+            draw(comp);
+            probeDrawn = probeDrawn || comp.valid;
             prevSnap = std::move(curSnap);
             prevTime = curTime;
             if (onceMode) break;

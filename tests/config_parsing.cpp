@@ -1,5 +1,5 @@
-// config.ini handling (unusable values keep their defaults and are reported, never applied)
-// and removal of the installed files.
+// config.ini handling (unusable values keep their defaults and are reported, never applied),
+// removal of the installed files, and the console dashboard.
 #include <cstdlib>
 
 #include "../src/main.cpp"
@@ -134,13 +134,124 @@ void test_uninstall_removes_install_dir() {
     RemoveDirectoryW(dir.c_str());
 }
 
+std::string dashboard_text(const CompositorStats& comp, bool cpuMeasured) {
+    GuardConfig cfg{};
+    cfg.monitorOnly = true;
+    const CpuTopology topo{};
+    StabilityEngine engine(cfg, topo, false);
+    std::ostringstream text;
+    auto* const console = std::cout.rdbuf(text.rdbuf());
+    print_dashboard(cfg, topo, false, false, comp, TickSummary{}, engine, /*clearScreen=*/false, cpuMeasured);
+    std::cout.rdbuf(console);
+    return text.str();
+}
+
+void test_dashboard_before_first_measurement() {
+    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+    const auto early = dashboard_text({}, false);
+    check(has(early, "System Load  : measuring...") && has(early, "MPO Overlays: measuring...") &&
+          has(early, "DwmFlush()      : measuring...") && has(early, "dwm.exe         : measuring..."),
+          "the first frame must say what is still being measured");
+    check(!has(early, "0.0%") && !has(early, "PID 0") && !has(early, "(none)") && !has(early, "DISABLED"),
+          "the first frame must not show figures nobody measured");
+
+    CompositorStats comp{};
+    comp.valid = true;
+    comp.dwmHz = comp.dwmTargetHz = 60.0;
+    const auto full = dashboard_text(comp, true);
+    check(!has(full, "measuring...") && has(full, "0.0% total CPU") && has(full, "[HEALTHY]") && has(full, "(none)"),
+          "a measured frame must show every figure");
+}
+
+void test_dashboard_interval() {
+    int probes = 0;
+    int draws = 0;
+    bool drawn = false;
+    const auto draw = [&](const CompositorStats& comp) {
+        check(comp.valid, "drew a probe that is not valid");
+        ++draws;
+    };
+    const auto never = [&] { return CompositorStats{}; };
+    const auto third = [&] {
+        CompositorStats comp{};
+        comp.valid = ++probes >= 3;
+        return comp;
+    };
+    double start = qpc_now_ms();
+    wait_dashboard_interval(50, drawn, never, draw);
+    check(!drawn && draws == 0 && qpc_now_ms() - start >= 50.0, "without a probe the interval passes unchanged");
+
+    start = qpc_now_ms();
+    wait_dashboard_interval(2000, drawn, third, draw);
+    check(drawn && draws == 1 && probes == 3, "the first valid probe is drawn once, as soon as it arrives");
+    check(qpc_now_ms() - start >= 2000.0, "the early frame must not shorten the CPU measurement");
+
+    start = qpc_now_ms();
+    wait_dashboard_interval(50, drawn, third, draw);
+    check(draws == 1 && probes == 3 && qpc_now_ms() - start >= 50.0, "later intervals draw nothing extra");
+}
+
+// Runs in a child with its own hidden console, because the test's output is usually redirected.
+int console_child() {
+    attach_or_alloc_console(false);
+    UniqueHandle screen(CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr), CloseHandle);
+    const auto column = [&] {
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        return GetConsoleScreenBufferInfo(screen.get(), &info) ? static_cast<int>(info.dwCursorPosition.X) : -1;
+    };
+    const auto line = [&] {
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        char text[16]{};
+        DWORD read = 0;
+        if (GetConsoleScreenBufferInfo(screen.get(), &info)) {
+            ReadConsoleOutputCharacterA(screen.get(), text, 5, COORD{0, info.dwCursorPosition.Y}, &read);
+        }
+        return std::string(text);
+    };
+    if (column() != 0) return 10;
+    std::cout << "ab" << 1;
+    if (column() != 0) return 11; // written piece by piece
+    std::cerr << "zz";
+    if (line() != "ab1zz") return 12; // lost, or behind the error text
+    std::cout << '\n';
+    for (int i = 0; i < 2000; ++i) std::cout << "a frame larger than the output buffer .........\n";
+    std::cout << "end" << 42;
+    std::cout.flush();
+    if (line() != "end42") return 13;
+    return 0;
+}
+
+void test_console_output_is_buffered() {
+    std::wstring command = L"\"" + get_self_exe_path() + L"\" --console-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    check(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                         &startup, &child) != FALSE, "start the console child");
+    CloseHandle(child.hThread);
+    UniqueHandle process(child.hProcess, CloseHandle);
+    if (WaitForSingleObject(process.get(), 15000) != WAIT_OBJECT_0) {
+        TerminateProcess(process.get(), 1);
+        check(false, "the console child timed out");
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(process.get(), &code);
+    if (code != 0) std::cerr << "console child exit code " << code << '\n';
+    check(code == 0, "console output must be buffered, complete and in order");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--console-child") == 0) return console_child();
     test_valid_values();
     test_defaults();
     test_rejected_values();
     test_uninstall_removes_install_dir();
-    std::cout << "Config and uninstall checks passed.\n";
+    test_dashboard_before_first_measurement();
+    test_dashboard_interval();
+    test_console_output_is_buffered();
+    std::cout << "Config, uninstall and console checks passed.\n";
     return 0;
 }
