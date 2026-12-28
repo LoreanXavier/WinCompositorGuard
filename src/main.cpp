@@ -3997,12 +3997,104 @@ private:
 // Tray Application Context
 // ---------------------------------------------------------------------------
 
+constexpr DWORD TRAY_EXIT_WAIT_MS = 2000;
+
+// Shell_NotifyIcon waits for Explorer: 35 s when it hangs. One worker therefore makes every call,
+// so the tray thread keeps answering Pause, Exit and setup. Only the newest icon state is sent.
+class TrayNotifier {
+public:
+    void update(const NOTIFYICONDATAW& icon) {
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            state_->icon = icon;
+            state_->dirty = true;
+        }
+        state_->wake.notify_all();
+        if (!started_) {
+            // Detached: a call Explorer never answers must not hold up exit. The worker shares
+            // ownership of the state, so it can outlive this object.
+            std::thread(run, state_).detach();
+            started_ = true;
+        }
+    }
+
+    // Shown once the icon is in the tray.
+    void balloon(const NOTIFYICONDATAW& notice) {
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            state_->notice = notice;
+        }
+        state_->wake.notify_all();
+    }
+
+    // Removes the icon. False means that Explorer did not answer in time: a call may still be
+    // using the icons and the window, so the caller must leave them for process exit.
+    bool stop(DWORD waitMs) {
+        if (!started_) return true;
+        std::unique_lock<std::mutex> lk(state_->mu);
+        state_->stopping = true;
+        state_->wake.notify_all();
+        return state_->wake.wait_for(lk, std::chrono::milliseconds(waitMs), [this] { return state_->done; });
+    }
+
+private:
+    struct State {
+        std::mutex mu;
+        std::condition_variable wake;
+        NOTIFYICONDATAW icon{};
+        std::optional<NOTIFYICONDATAW> notice;
+        bool dirty = false;
+        bool stopping = false;
+        bool done = false;
+    };
+
+    static void run(std::shared_ptr<State> state) {
+        State& s = *state;
+        std::unique_lock<std::mutex> lk(s.mu);
+        const auto notify = [&lk](DWORD message, NOTIFYICONDATAW data) {
+            lk.unlock();
+            const bool ok = Shell_NotifyIconW(message, &data);
+            lk.lock();
+            return ok;
+        };
+        bool shown = false;
+        for (int failures = 0;;) {
+            const auto work = [&] { return s.stopping || s.dirty || (shown && s.notice); };
+            if (shown) s.wake.wait(lk, work);
+            else s.wake.wait_for(lk, std::chrono::milliseconds(failures < 10 ? 400 : 2000), work);
+
+            if (s.stopping) {
+                notify(NIM_DELETE, s.icon);
+                s.done = true;
+                s.wake.notify_all();
+                return;
+            }
+            if (s.dirty || !shown) {
+                s.dirty = false;
+                const NOTIFYICONDATAW icon = s.icon;
+                // A new or restarted taskbar does not know the icon yet, so it refuses the change.
+                shown = notify(NIM_MODIFY, icon) || (!s.stopping && notify(NIM_ADD, icon));
+                failures = shown ? 0 : failures + 1;
+            }
+            if (shown && s.notice && !s.stopping) {
+                const NOTIFYICONDATAW notice = *s.notice;
+                s.notice.reset();
+                notify(NIM_MODIFY, notice);
+            }
+        }
+    }
+
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    bool started_ = false;
+};
+
 struct TrayContext {
     GuardConfig* cfg = nullptr;
     CpuTopology topo{};
     CompositorMonitor* compMon = nullptr;
     StabilityEngine* engine = nullptr;
     NOTIFYICONDATAW nid{};
+    TrayNotifier notifier;
     HICON iconGreen = nullptr;
     HICON iconYellow = nullptr;
     HICON iconRed = nullptr;
@@ -4019,13 +4111,15 @@ struct TrayContext {
 static TrayContext* g_tray = nullptr;
 static UINT g_wmTaskbarCreated = 0;
 
-static bool register_tray_icon_with_retry() {
-    if (!g_tray || !g_tray->hwnd) return false;
-    for (int i = 0; i < 10; ++i) {
-        if (Shell_NotifyIconW(NIM_ADD, &g_tray->nid)) return true;
-        Sleep(400);
+static void close_tray(TrayContext& ctx, DWORD waitMs = TRAY_EXIT_WAIT_MS) {
+    if (ctx.notifier.stop(waitMs)) {
+        DestroyIcon(ctx.iconGreen);
+        DestroyIcon(ctx.iconYellow);
+        DestroyIcon(ctx.iconRed);
+        DestroyIcon(ctx.iconGray);
+        if (IsWindow(ctx.hwnd)) DestroyWindow(ctx.hwnd);
     }
-    return false;
+    g_tray = nullptr;
 }
 
 static void update_tray_icon_and_tip() {
@@ -4069,17 +4163,15 @@ static void update_tray_icon_and_tip() {
 
     g_tray->nid.hIcon = icon;
     wcsncpy_s(g_tray->nid.szTip, tip, _TRUNCATE);
-    if (!Shell_NotifyIconW(NIM_MODIFY, &g_tray->nid)) {
-        Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
-    }
+    g_tray->notifier.update(g_tray->nid);
 }
 
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_wmTaskbarCreated != 0 && msg == g_wmTaskbarCreated) {
-        if (g_tray) Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
+        if (g_tray) g_tray->notifier.update(g_tray->nid);
         return 0;
     }
-    if (msg == WM_TRAYICON) {
+    if (msg == WM_TRAYICON && g_tray) {
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == WM_LBUTTONDBLCLK) {
             if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
                 std::wstring self = get_self_exe_path();
@@ -4151,7 +4243,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         notice.dwInfoFlags = NIIF_WARNING;
                         wcscpy_s(notice.szInfoTitle, APP_NAME);
                         wcscpy_s(notice.szInfo, failure);
-                        Shell_NotifyIconW(NIM_MODIFY, &notice);
+                        g_tray->notifier.balloon(notice);
                         g_tray->autoStartCached = is_autostart_installed();
                     } else {
                         g_tray->autoStartCached = !autoStart;
@@ -4669,7 +4761,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         ctx.nid.uCallbackMessage = WM_TRAYICON;
         ctx.nid.hIcon = ctx.iconGreen;
         wcsncpy_s(ctx.nid.szTip, L"WinCompositorGuard | Initializing...", _TRUNCATE);
-        register_tray_icon_with_retry();
+        ctx.notifier.update(ctx.nid);
 
         SetTimer(hwnd, 1, 2000, nullptr);
     }
@@ -4700,13 +4792,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         engine.set_heal_toast_hwnd(nullptr);
         ctx.healToast.dismiss();
         KillTimer(hwnd, 1);
-        Shell_NotifyIconW(NIM_DELETE, &ctx.nid);
-        DestroyIcon(ctx.iconGreen);
-        DestroyIcon(ctx.iconYellow);
-        DestroyIcon(ctx.iconRed);
-        DestroyIcon(ctx.iconGray);
-        if (IsWindow(hwnd)) DestroyWindow(hwnd);
-        g_tray = nullptr;
+        close_tray(ctx);
     }
 
     if (guardThread.joinable()) guardThread.join();

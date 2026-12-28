@@ -1,6 +1,7 @@
 // Exercise the real engine and handoff helpers without starting the daemon or installer.
 #define WCG_AFFINITY_LIFECYCLE_TEST
 #include "../src/main.cpp"
+#include <functional>
 #include <stdexcept>
 
 namespace {
@@ -13,11 +14,12 @@ void check(bool condition, const char* message) {
 
 class Child {
 public:
-    explicit Child(const std::wstring& args)
+    explicit Child(const std::wstring& args, wchar_t* desktop = nullptr)
         : process_(nullptr, CloseHandle), thread_(nullptr, CloseHandle) {
         const auto image = get_self_exe_path();
         std::wstring command = L"\"" + image + L"\" " + args;
         STARTUPINFOW startup{sizeof(startup)};
+        startup.lpDesktop = desktop;
         PROCESS_INFORMATION process{};
         check(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                              nullptr, nullptr, &startup, &process), "create disposable child");
@@ -861,12 +863,233 @@ void test_child_status() {
     }
 }
 
+// A stand-in for Explorer's taskbar. It lives on a private desktop, so no real tray is touched.
+class FakeTaskbar {
+public:
+    FakeTaskbar() {
+        UniqueHandle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        check(answer_ && ready, "create stand-in taskbar events");
+        thread_ = std::thread([&] {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = proc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"Shell_TrayWnd";
+            RegisterClassW(&wc);
+            window_ = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+                                      nullptr, nullptr, wc.hInstance, this);
+            SetEvent(ready.get());
+            MSG msg{};
+            while (window_ && GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        });
+        WaitForSingleObject(ready.get(), INFINITE);
+    }
+
+    ~FakeTaskbar() {
+        SetEvent(answer_.get());
+        if (window_) PostMessageW(window_, WM_CLOSE, 0, 0);
+        thread_.join();
+    }
+
+    void hang() { ResetEvent(answer_.get()); }
+    void recover() { SetEvent(answer_.get()); }
+    void expect(const std::function<bool(const FakeTaskbar&)>& condition, const char* message) {
+        std::unique_lock<std::mutex> lk(mu_);
+        check(changed_.wait_for(lk, std::chrono::milliseconds(waitMs), [&] { return condition(*this); }), message);
+    }
+
+    // Read these inside expect().
+    bool shown = false;
+    int calls = 0;
+    int waiting = 0;
+    std::wstring tip;
+    std::wstring balloon;
+
+private:
+    static LRESULT CALLBACK proc(HWND window, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_CREATE) {
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(
+                reinterpret_cast<const CREATESTRUCTW*>(lParam)->lpCreateParams));
+        }
+        if (msg == WM_DESTROY) PostQuitMessage(0);
+        if (msg == WM_COPYDATA) {
+            return reinterpret_cast<FakeTaskbar*>(GetWindowLongPtrW(window, GWLP_USERDATA))
+                ->receive(*reinterpret_cast<const COPYDATASTRUCT*>(lParam));
+        }
+        return DefWindowProcW(window, msg, wParam, lParam);
+    }
+
+    // Shell_NotifyIcon sends a signature, the message and NOTIFYICONDATA with 32-bit handles.
+    LRESULT receive(const COPYDATASTRUCT& data) {
+        constexpr size_t messageAt = 4, flagsAt = 20, tipAt = 32, infoAt = 296;
+        if (data.dwData != 1 || data.cbData < infoAt + sizeof(NOTIFYICONDATAW::szInfo)) return FALSE;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++waiting;
+        }
+        changed_.notify_all();
+        WaitForSingleObject(answer_.get(), INFINITE);
+
+        const auto* bytes = static_cast<const BYTE*>(data.lpData);
+        DWORD message = 0, flags = 0;
+        std::memcpy(&message, bytes + messageAt, sizeof(message));
+        std::memcpy(&flags, bytes + flagsAt, sizeof(flags));
+        std::lock_guard<std::mutex> lk(mu_);
+        --waiting;
+        ++calls;
+        const bool known = shown;
+        if (message != NIM_DELETE && known == (message == NIM_MODIFY)) {
+            shown = true;
+            if (flags & NIF_TIP) tip = reinterpret_cast<const wchar_t*>(bytes + tipAt);
+            if (flags & NIF_INFO) balloon = reinterpret_cast<const wchar_t*>(bytes + infoAt);
+        }
+        if (message == NIM_DELETE) shown = false;
+        changed_.notify_all();
+        return message == NIM_ADD ? !known : known;
+    }
+
+    UniqueHandle answer_{CreateEventW(nullptr, TRUE, TRUE, nullptr), CloseHandle};
+    std::mutex mu_;
+    std::condition_variable changed_;
+    std::thread thread_;
+    HWND window_ = nullptr;
+};
+
+class FakeTray {
+public:
+    FakeTray() {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = tray_wnd_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"WcgTestTray";
+        RegisterClassW(&wc);
+        window = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+                                 nullptr, nullptr, wc.hInstance, nullptr);
+        check(window != nullptr, "create a tray window");
+        ctx.cfg = &cfg;
+        ctx.compMon = &monitor;
+        ctx.engine = &engine;
+        ctx.hwnd = window;
+        for (HICON* icon : {&ctx.iconGreen, &ctx.iconYellow, &ctx.iconRed, &ctx.iconGray}) {
+            *icon = create_status_icon(RGB(46, 204, 113));
+        }
+        ctx.nid.cbSize = sizeof(ctx.nid);
+        ctx.nid.hWnd = window;
+        ctx.nid.uID = ID_TRAY_ICON;
+        ctx.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        ctx.nid.uCallbackMessage = WM_TRAYICON;
+        g_tray = &ctx;
+    }
+
+    ~FakeTray() {
+        if (g_tray) close_tray(ctx, 0);
+    }
+
+    void refresh(bool paused) {
+        cfg.paused.store(paused);
+        SendMessageW(window, WM_TIMER, 1, 0);
+    }
+
+    GuardConfig cfg = test_config();
+    StabilityEngine engine{cfg, CpuTopology{}, false, nullptr};
+    CompositorMonitor monitor;
+    TrayContext ctx;
+    HWND window = nullptr;
+};
+
+bool shows_paused(const FakeTaskbar& bar) { return bar.shown && bar.tip.find(L"PAUSED") != std::wstring::npos; }
+bool shows_running(const FakeTaskbar& bar) { return bar.shown && bar.tip.find(L"PAUSED") == std::wstring::npos; }
+
+// Runs in a child process on a private desktop.
+void test_tray_notifications() {
+    check(FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr, "the private desktop has a real taskbar");
+    g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    {
+        // The taskbar appears after the guard, and is later replaced by a new one.
+        FakeTray tray;
+        tray.refresh(false);
+        Sleep(100);
+        {
+            FakeTaskbar bar;
+            bar.expect(shows_running, "the icon was not added to a taskbar that appeared later");
+            NOTIFYICONDATAW notice = tray.ctx.nid;
+            notice.uFlags = NIF_INFO;
+            wcscpy_s(notice.szInfo, L"notice");
+            tray.ctx.notifier.balloon(notice);
+            bar.expect([](const FakeTaskbar& b) { return b.balloon == L"notice"; }, "the balloon was not shown");
+        }
+        FakeTaskbar restarted;
+        SendMessageW(tray.window, g_wmTaskbarCreated, 0, 0);
+        restarted.expect(shows_running, "the icon did not return after an Explorer restart");
+        const HWND window = tray.window;
+        close_tray(tray.ctx, waitMs);
+        restarted.expect([](const FakeTaskbar& b) { return !b.shown; }, "a normal exit left the icon behind");
+        check(!IsWindow(window), "a normal exit left the tray window behind");
+    }
+    {
+        // Every wait below ends only because the tray thread itself lets the taskbar go on, so a
+        // blocking call would stop this test until its time limit.
+        FakeTaskbar bar;
+        FakeTray tray;
+        tray.refresh(false);
+        bar.expect(shows_running, "the icon was not added");
+        bar.hang();
+        tray.refresh(true);
+        bar.expect([](const FakeTaskbar& b) { return b.waiting == 1; }, "the taskbar got no update to hang on");
+        int before = 0;
+        bar.expect([&](const FakeTaskbar& b) { before = b.calls; return true; }, "read the call count");
+        for (int i = 0; i < 1000; ++i) tray.refresh(i % 2 != 0);
+        bar.recover();
+        bar.expect([&](const FakeTaskbar& b) { return b.calls >= before + 2 && shows_paused(b); },
+                   "the newest state was not shown after a hang");
+        Sleep(100);
+        bar.expect([&](const FakeTaskbar& b) { return b.calls == before + 2; }, "old states were sent after a hang");
+
+        bar.hang();
+        tray.refresh(false);
+        bar.expect([](const FakeTaskbar& b) { return b.waiting == 1; }, "the taskbar got no second update");
+        close_tray(tray.ctx, 50);
+        ICONINFO icon{};
+        check(IsWindow(tray.window) && GetIconInfo(tray.ctx.iconGreen, &icon),
+              "exit freed the window or an icon that a stuck call may still use");
+        DeleteObject(icon.hbmColor);
+        DeleteObject(icon.hbmMask);
+        SendMessageW(tray.window, WM_TRAYICON, 0, WM_RBUTTONUP); // must be ignored once the tray is closed
+        bar.recover();
+        bar.expect([](const FakeTaskbar& b) { return !b.shown; }, "the icon was not removed after a late answer");
+        DestroyWindow(tray.window);
+    }
+    // Last: leave a call that is never answered. The child process must still end by itself.
+    auto* stuck = new FakeTaskbar;
+    FakeTray tray;
+    stuck->hang();
+    tray.refresh(false);
+    stuck->expect([](const FakeTaskbar& b) { return b.waiting == 1; }, "the taskbar got no last update");
+    close_tray(tray.ctx, 50);
+}
+
+void test_tray_on_private_desktop() {
+    std::wstring name = L"WcgTrayTest" + std::to_wstring(GetCurrentProcessId());
+    const HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    check(desktop != nullptr, "create a private desktop");
+    const Child child(L"tray", name.data());
+    DWORD code = 1;
+    const bool ended = WaitForSingleObject(child.handle(), 4 * waitMs) == WAIT_OBJECT_0 &&
+                       GetExitCodeProcess(child.handle(), &code);
+    CloseDesktop(desktop);
+    check(ended, "a tray update waited for a hung taskbar");
+    check(code == 0, "tray notification checks failed");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "idle") {
             Sleep(INFINITE);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "tray") {
+            test_tray_notifications();
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "exit-with") ExitProcess(std::stoul(argv[2]));
@@ -882,6 +1105,7 @@ int main(int argc, char** argv) {
         test_observe_dwm();
         test_compiler_throttle();
         test_runaway_thread();
+        test_tray_on_private_desktop();
 
         auto available = read_mask(GetCurrentProcess());
         const auto first = available & -available;
