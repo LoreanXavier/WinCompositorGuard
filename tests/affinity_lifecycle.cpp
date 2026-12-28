@@ -680,6 +680,155 @@ void test_crash_journal(const TestMasks& masks) {
           "a clean exit left a journal behind");
 }
 
+// 1 = EcoQoS on, 0 = left to Windows, -1 = cannot be read here.
+int eco_qos(const Child& child) {
+    using GetInfo = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+    const auto getInfo = reinterpret_cast<GetInfo>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation")));
+    WCG_PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    if (!getInfo || !getInfo(child.handle(), ProcessPowerThrottling, &state, sizeof(state))) return -1;
+    return (state.ControlMask & state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) ? 1 : 0;
+}
+
+// The child under a compiler's name, with every thread either waiting for a CPU or blocked.
+ProcSample compiler_sample(const Child& child, bool ready, const wchar_t* name = L"cl.exe") {
+    auto sample = sample_for(child.pid);
+    sample.lowerName = name;
+    for (auto& [tid, thread] : sample.threads) thread.ready = ready;
+    return sample;
+}
+
+std::string read_file(const std::wstring& path) {
+    std::ifstream in{std::filesystem::path(path), std::ios::binary};
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+void test_starvation_relief() {
+    Child compiler(L"idle");
+    const DWORD baseline = GetPriorityClass(compiler.handle());
+    if (baseline != NORMAL_PRIORITY_CLASS && baseline != BELOW_NORMAL_PRIORITY_CLASS) {
+        std::cerr << "Skipping the starvation relief check: the test itself runs at an unusual priority.\n";
+        return;
+    }
+    wchar_t tempDir[MAX_PATH]{};
+    check(GetTempPathW(MAX_PATH, tempDir) != 0, "locate the temporary directory");
+    const std::wstring path = std::wstring(tempDir) + L"wcg-relief-test-" +
+        std::to_wstring(GetCurrentProcessId()) + L".journal";
+
+    auto cfg = test_config();
+    cfg.throttleCompilers = true;
+    cfg.isolateInteractiveCore = false;
+    CpuTopology topo;
+    topo.fullMask = 3; // two CPUs: one compiler may be lifted at a time
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create starvation-relief shutdown event");
+    const auto class_of = [](const Child& child) { return GetPriorityClass(child.handle()); };
+    const auto tick = [&](StabilityEngine& engine, bool ready, double coresUsed = 0.0) {
+        Samples before{{compiler.pid, compiler_sample(compiler, ready)}};
+        Samples after = before;
+        after.at(compiler.pid).totalTime100ns += static_cast<int64_t>(coresUsed * 1e7);
+        engine.step(before, after, 1.0);
+    };
+    {
+        StabilityEngine engine(cfg, topo, true, shutdown.get());
+        engine.set_journal_path(path);
+        tick(engine, false);
+        check(class_of(compiler) == IDLE_PRIORITY_CLASS, "compiler was not throttled");
+        const int throttledEco = eco_qos(compiler);
+        tick(engine, false);
+        check(class_of(compiler) == IDLE_PRIORITY_CLASS, "a compiler that waits for I/O was lifted");
+        tick(engine, true, 0.5);
+        check(class_of(compiler) == IDLE_PRIORITY_CLASS, "a compiler that makes progress was lifted");
+
+        const std::string journal = read_file(path);
+        check(DeleteFileW(path.c_str()), "remove the journal to detect a rewrite");
+        tick(engine, true);
+        check(class_of(compiler) == baseline, "a starved compiler was not lifted");
+        check(eco_qos(compiler) <= 0, "a lifted compiler kept EcoQoS");
+        tick(engine, true, 0.9);
+        check(class_of(compiler) == baseline, "a lifted compiler was throttled at once");
+        int lowered = 0;
+        for (int i = 0; i < 10 && class_of(compiler) == baseline; ++i, ++lowered) tick(engine, true, 0.9);
+        check(lowered > 0 && lowered < 10 && class_of(compiler) == IDLE_PRIORITY_CLASS,
+              "a lifted compiler never went back to Idle");
+        check(eco_qos(compiler) == throttledEco, "EcoQoS did not come back after the lift");
+        check(!file_exists(path), "a lift rewrote the crash journal");
+
+        // Pause, Exit and Reload Config all go through this restore.
+        tick(engine, true);
+        check(class_of(compiler) == baseline, "a compiler that starved again was not lifted again");
+        check(engine.set_paused(true), "pause with a lifted compiler");
+        check(class_of(compiler) == baseline && eco_qos(compiler) <= 0, "pause lost the original state of a lifted compiler");
+        tick(engine, true);
+        check(class_of(compiler) == baseline, "a paused guard changed a compiler");
+        check(engine.set_paused(false), "resume after a pause with a lifted compiler");
+
+        // A guard killed during a lift: the record written when it throttled is enough.
+        write_journal(path, journal.substr(journal.find('\n') + 1));
+        check(recover_owned_state(path).has_value() && class_of(compiler) == baseline,
+              "recovery changed a compiler that was back at its original class");
+    }
+
+    // One that started above Normal is lifted to Normal only, and still gets its own class back.
+    check(SetPriorityClass(compiler.handle(), ABOVE_NORMAL_PRIORITY_CLASS), "raise the disposable compiler");
+    for (const bool crash : {false, true}) {
+        cfg.paused.store(false);
+        StabilityEngine engine(cfg, topo, true, shutdown.get());
+        engine.set_journal_path(path);
+        tick(engine, false);
+        tick(engine, true);
+        check(class_of(compiler) == NORMAL_PRIORITY_CLASS, "a high-priority compiler was not lifted to Normal");
+        if (crash) check(recover_owned_state(path) == 1, "recovery skipped a lifted compiler");
+        else check(engine.set_paused(true), "pause with a lifted high-priority compiler");
+        check(class_of(compiler) == ABOVE_NORMAL_PRIORITY_CLASS, "a lifted compiler lost its original class");
+    }
+
+    // ninja -> cmd -> cl: the compiler starts at Idle, so the guard never throttles it itself.
+    // The unowned one was put at Idle by somebody else and is none of our business.
+    Child ninja(L"idle"), shell(L"idle"), nested(L"idle"), sibling(L"idle"), unowned(L"idle");
+    StabilityEngine engine(cfg, topo, true, shutdown.get());
+    Samples before{{ninja.pid, compiler_sample(ninja, false, L"ninja.exe")}};
+    engine.step(before, before, 1.0);
+    check(class_of(ninja) == IDLE_PRIORITY_CLASS, "ninja was not throttled");
+    for (const Child* child : {&shell, &nested, &sibling, &unowned}) {
+        check(SetPriorityClass(child->handle(), IDLE_PRIORITY_CLASS), "model an inherited Idle class");
+    }
+    const auto snapshot = [&] {
+        Samples samples{{ninja.pid, compiler_sample(ninja, false, L"ninja.exe")},
+                        {shell.pid, compiler_sample(shell, false, L"cmd.exe")}};
+        samples.at(shell.pid).parentPid = ninja.pid;
+        for (const Child* child : {&nested, &sibling, &unowned}) {
+            samples.emplace(child->pid, compiler_sample(*child, true));
+        }
+        samples.at(nested.pid).parentPid = shell.pid;
+        samples.at(sibling.pid).parentPid = ninja.pid;
+        return samples;
+    };
+    engine.step(before, snapshot(), 1.0);
+    check(class_of(shell) == lifted_compiler_class(baseline), "a shell started by ninja stayed at Idle");
+    check(class_of(nested) == IDLE_PRIORITY_CLASS && class_of(sibling) == IDLE_PRIORITY_CLASS,
+          "a compiler lost the throttle it inherited");
+    auto now = snapshot();
+    engine.step(now, now, 1.0);
+    check((class_of(nested) == baseline) != (class_of(sibling) == baseline),
+          "not exactly one of two starved compilers was lifted on two CPUs");
+    check(class_of(unowned) == IDLE_PRIORITY_CLASS, "relief touched a compiler the guard never throttled");
+
+    // The PID of a throttled compiler now belongs to another process.
+    engine.set_paused(true);
+    check(class_of(nested) == baseline && class_of(sibling) == baseline, "pause left an inherited Idle class behind");
+    check(class_of(unowned) == IDLE_PRIORITY_CLASS, "pause changed a class the guard never set");
+    engine.set_paused(false);
+    before = {{sibling.pid, compiler_sample(sibling, false)}};
+    engine.step(before, before, 1.0);
+    before = {{sibling.pid, compiler_sample(sibling, true)}};
+    before.at(sibling.pid).creationTime += 1;
+    engine.step(before, before, 1.0);
+    check(class_of(sibling) == IDLE_PRIORITY_CLASS, "relief acted on a reused PID");
+    DeleteFileW(path.c_str());
+}
+
 std::wstring wide_arg(const std::string& value) {
     return {value.begin(), value.end()};
 }
@@ -881,6 +1030,7 @@ int main(int argc, char** argv) {
         test_shutdown_resume();
         test_observe_dwm();
         test_compiler_throttle();
+        test_starvation_relief();
         test_runaway_thread();
 
         auto available = read_mask(GetCurrentProcess());
