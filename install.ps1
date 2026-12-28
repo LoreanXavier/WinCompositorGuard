@@ -14,8 +14,28 @@ if (-not [System.IO.Directory]::Exists($tempDir)) {
 }
 $tempExe = Join-Path $tempDir "WinCompositorGuard-setup.exe"
 
+# Give up after 30 seconds without an answer or without new data. A slow download that keeps moving is
+# never cut off. -TimeoutSec only covers the wait for the headers; the gaps in a download need
+# -OperationTimeoutSeconds (PowerShell 7.4+) or, in Windows PowerShell 5.1, the read timeout of the
+# underlying request, which its cmdlets do not expose.
+$webLimits = @{ TimeoutSec = 30 }
+if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey("OperationTimeoutSeconds")) {
+    $webLimits.OperationTimeoutSeconds = 30
+} elseif ($PSVersionTable.PSVersion.Major -lt 6) {
+    class WcgRequestCreator : System.Net.IWebRequestCreate {
+        [System.Net.WebRequest] Create([uri]$uri) {
+            $request = [System.Net.WebRequest]::CreateDefault($uri)
+            $request.ReadWriteTimeout = 30000
+            return $request
+        }
+    }
+    foreach ($prefix in "https://api.github.com/repos/$repo/", "https://github.com/$repo/") {
+        $null = [System.Net.WebRequest]::RegisterPrefix($prefix, [WcgRequestCreator]::new())
+    }
+}
+
 Write-Host "Fetching latest release metadata from github.com/$repo..."
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "WinCompositorGuard-Installer" }
+$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "WinCompositorGuard-Installer" } @webLimits
 $asset = $release.assets | Where-Object { $_.name -eq "WinCompositorGuard.exe" } | Select-Object -First 1
 if (-not $asset) {
     throw "No WinCompositorGuard.exe asset found in release $($release.tag_name)."
@@ -23,7 +43,7 @@ if (-not $asset) {
 
 try {
     Write-Host "Downloading WinCompositorGuard $($release.tag_name)..."
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempExe -UseBasicParsing
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempExe -UseBasicParsing @webLimits
 
     # Verify SHA256 against SHA256SUMS.txt before executing (handles PowerShell 5.1 byte[] Content).
     # A release without a usable checksum is refused: the binary is about to run elevated.
@@ -31,7 +51,7 @@ try {
     if (-not $sumAsset) {
         throw "Release $($release.tag_name) has no SHA256SUMS.txt, so the download cannot be verified. Nothing was installed."
     }
-    $sumResp = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing
+    $sumResp = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing @webLimits
     $sums = if ($sumResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($sumResp.Content) } else { [string]$sumResp.Content }
     $matchLine = ($sums -split "`r?`n" | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?WinCompositorGuard\.exe\s*$" } | Select-Object -First 1)
     if (-not $matchLine) {

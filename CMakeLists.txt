@@ -48,7 +48,7 @@ if (BUILD_TESTING)
     set_tests_properties(cpu_topology PROPERTIES TIMEOUT 30)
 
     add_executable(config_parsing_test tests/config_parsing.cpp)
-    target_link_libraries(config_parsing_test PRIVATE ${wcg_windows_libraries})
+    target_link_libraries(config_parsing_test PRIVATE ${wcg_windows_libraries} ws2_32)
     add_test(NAME config_parsing COMMAND config_parsing_test)
     set_tests_properties(config_parsing PROPERTIES TIMEOUT 30)
 

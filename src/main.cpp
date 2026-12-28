@@ -3125,6 +3125,104 @@ private:
 // downloads or executes remote binaries)
 // ---------------------------------------------------------------------------
 
+// One asynchronous GET. WinHTTP may still call back after the request handle has been closed, so the
+// request keeps itself alive until HANDLE_CLOSING, which is documented as the last callback.
+struct HttpGet {
+    UniqueHandle completed{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
+    std::atomic<bool> succeeded{false};
+    std::atomic<DWORD> available{0};
+    std::vector<char> chunk = std::vector<char>(8192);
+    std::shared_ptr<HttpGet> self;
+
+    static void CALLBACK on_status(HINTERNET, DWORD_PTR context, DWORD status, LPVOID info, DWORD length) {
+        auto* get = reinterpret_cast<HttpGet*>(context);
+        if (!get) return;
+        switch (status) {
+        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: {
+            const auto last = std::move(get->self);
+            return;
+        }
+        case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+            get->available = *static_cast<DWORD*>(info);
+            break;
+        case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+            get->available = length;
+            break;
+        case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            break;
+        default:
+            return;
+        }
+        get->succeeded = status != WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
+        SetEvent(get->completed.get());
+    }
+};
+
+// Fetches one page within `deadlineMs`, which covers the whole request: name lookup, connection, TLS,
+// headers and body. Closing the request handle cancels whatever is still in flight. A body that was
+// cut short still counts, because the release tag comes early in it.
+static bool http_get(const wchar_t* host, INTERNET_PORT port, const wchar_t* path, bool secure,
+                     DWORD deadlineMs, std::string& outStr) {
+    const ULONGLONG deadline = GetTickCount64() + deadlineMs;
+    const auto get = std::make_shared<HttpGet>();
+    if (!get->completed) return false;
+    const auto finished = [&](BOOL started) {
+        if (!started) return false;
+        const ULONGLONG now = GetTickCount64();
+        return now < deadline &&
+               WaitForSingleObject(get->completed.get(), static_cast<DWORD>(deadline - now)) == WAIT_OBJECT_0 &&
+               get->succeeded.load();
+    };
+
+    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.1",
+                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    if (!hSess) return false;
+
+    bool ok = false;
+    HINTERNET hConn = WinHttpConnect(hSess, host, port, 0);
+    if (hConn) {
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            secure ? WINHTTP_FLAG_SECURE : 0);
+        if (hReq) {
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+            DWORD_PTR context = reinterpret_cast<DWORD_PTR>(get.get());
+            if (WinHttpSetOption(hReq, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) &&
+                WinHttpSetStatusCallback(hReq, HttpGet::on_status,
+                                         WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                         0) != WINHTTP_INVALID_STATUS_CALLBACK) {
+                get->self = get;
+                if (finished(WinHttpSendRequest(hReq, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
+                                                WINHTTP_NO_REQUEST_DATA, 0, 0, context)) &&
+                    finished(WinHttpReceiveResponse(hReq, nullptr))) {
+                    DWORD status = 0, statusSz = sizeof(status);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
+                    if (status == 200) {
+                        while (outStr.size() <= 512 * 1024) {
+                            if (!finished(WinHttpQueryDataAvailable(hReq, nullptr)) || get->available == 0) break;
+                            const DWORD toRead = std::min<DWORD>(get->available, (DWORD)get->chunk.size());
+                            if (!finished(WinHttpReadData(hReq, get->chunk.data(), toRead, nullptr)) ||
+                                get->available == 0) break;
+                            outStr.append(get->chunk.data(), get->available);
+                        }
+                        ok = !outStr.empty();
+                    }
+                }
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+    return ok;
+}
+
 static bool http_get_text(const std::wstring& url, std::string& outStr) {
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
@@ -3136,50 +3234,7 @@ static bool http_get_text(const std::wstring& url, std::string& outStr) {
     uc.dwUrlPathLength = 2048;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
-
-    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.1",
-                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) return false;
-
-    bool ok = false;
-    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
-    if (hConn) {
-        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (hReq) {
-            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-            DWORD timeout = 15000;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
-            WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
-
-            if (WinHttpSendRequest(hReq, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hReq, nullptr)) {
-                DWORD status = 0, statusSz = sizeof(status);
-                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
-                if (status == 200) {
-                    std::vector<char> chunk(8192);
-                    while (true) {
-                        DWORD avail = 0;
-                        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-                        DWORD toRead = std::min<DWORD>(avail, (DWORD)chunk.size());
-                        DWORD read = 0;
-                        if (!WinHttpReadData(hReq, chunk.data(), toRead, &read) || read == 0) break;
-                        outStr.append(chunk.data(), read);
-                        if (outStr.size() > 512 * 1024) break;
-                    }
-                    ok = !outStr.empty();
-                }
-            }
-            WinHttpCloseHandle(hReq);
-        }
-        WinHttpCloseHandle(hConn);
-    }
-    WinHttpCloseHandle(hSess);
-    return ok;
+    return http_get(host, uc.nPort, path, /*secure=*/true, /*deadlineMs=*/10000, outStr);
 }
 
 static bool parse_semver(const std::string& s, int& maj, int& min, int& pat) {
